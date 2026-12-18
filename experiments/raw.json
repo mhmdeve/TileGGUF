@@ -1,0 +1,435 @@
+{
+  "keep": [
+    {
+      "params": {
+        "keep": 0.1,
+        "tokens": 30
+      },
+      "dense_ms": 11.347,
+      "tile_ms": 1.481,
+      "stream_ms": 1.099,
+      "speedup": 7.6617150573936526,
+      "rel_error": 0.3705,
+      "bytes_ratio": 0.09375,
+      "io_bytes_per_token": 221184,
+      "cache_hits": 60,
+      "cache_misses": 30
+    },
+    {
+      "params": {
+        "keep": 0.2,
+        "tokens": 30
+      },
+      "dense_ms": 11.641,
+      "tile_ms": 3.395,
+      "stream_ms": 2.923,
+      "speedup": 3.428865979381443,
+      "rel_error": 0.2921,
+      "bytes_ratio": 0.1875,
+      "io_bytes_per_token": 442368,
+      "cache_hits": 120,
+      "cache_misses": 60
+    },
+    {
+      "params": {
+        "keep": 0.3,
+        "tokens": 30
+      },
+      "dense_ms": 11.053,
+      "tile_ms": 3.27,
+      "stream_ms": 3.445,
+      "speedup": 3.3801223241590215,
+      "rel_error": 0.236,
+      "bytes_ratio": 0.3125,
+      "io_bytes_per_token": 663552,
+      "cache_hits": 210,
+      "cache_misses": 90
+    },
+    {
+      "params": {
+        "keep": 0.4,
+        "tokens": 30
+      },
+      "dense_ms": 9.228,
+      "tile_ms": 3.728,
+      "stream_ms": 4.049,
+      "speedup": 2.475321888412017,
+      "rel_error": 0.1954,
+      "bytes_ratio": 0.40625,
+      "io_bytes_per_token": 1548288,
+      "cache_hits": 180,
+      "cache_misses": 210
+    },
+    {
+      "params": {
+        "keep": 0.5,
+        "tokens": 30
+      },
+      "dense_ms": 9.357,
+      "tile_ms": 5.948,
+      "stream_ms": 6.582,
+      "speedup": 1.573133826496301,
+      "rel_error": 0.1774,
+      "bytes_ratio": 0.5,
+      "io_bytes_per_token": 2433024,
+      "cache_hits": 150,
+      "cache_misses": 330
+    },
+    {
+      "params": {
+        "keep": 0.7,
+        "tokens": 30
+      },
+      "dense_ms": 8.45,
+      "tile_ms": 6.618,
+      "stream_ms": 7.299,
+      "speedup": 1.2768207917799939,
+      "rel_error": 0.1216,
+      "bytes_ratio": 0.6875,
+      "io_bytes_per_token": 3981312,
+      "cache_hits": 120,
+      "cache_misses": 540
+    },
+    {
+      "params": {
+        "keep": 1.0,
+        "tokens": 30
+      },
+      "dense_ms": 8.29,
+      "tile_ms": 9.675,
+      "stream_ms": 12.894,
+      "speedup": 0.8568475452196381,
+      "rel_error": 0.0,
+      "bytes_ratio": 1.0,
+      "io_bytes_per_token": 5087232,
+      "cache_hits": 270,
+      "cache_misses": 690
+    }
+  ],
+  "threads": [
+    {
+      "params": {
+        "keep": 0.3,
+        "tokens": 30,
+        "threads": 1
+      },
+      "dense_ms": 13.926,
+      "tile_ms": 4.293,
+      "stream_ms": 4.638,
+      "speedup": 3.243885394828791,
+      "rel_error": 0.236,
+      "bytes_ratio": 0.3125,
+      "io_bytes_per_token": 663552,
+      "cache_hits": 210,
+      "cache_misses": 90
+    },
+    {
+      "params": {
+        "keep": 0.3,
+        "tokens": 30,
+        "threads": 2
+      },
+      "dense_ms": 9.194,
+      "tile_ms": 3.186,
+      "stream_ms": 3.582,
+      "speedup": 2.8857501569365978,
+      "rel_error": 0.236,
+      "bytes_ratio": 0.3125,
+      "io_bytes_per_token": 663552,
+      "cache_hits": 210,
+      "cache_misses": 90
+    },
+    {
+      "params": {
+        "keep": 0.3,
+        "tokens": 30,
+        "threads": 4
+      },
+      "dense_ms": 9.288,
+      "tile_ms": 3.612,
+      "stream_ms": 3.563,
+      "speedup": 2.5714285714285716,
+      "rel_error": 0.236,
+      "bytes_ratio": 0.3125,
+      "io_bytes_per_token": 663552,
+      "cache_hits": 210,
+      "cache_misses": 90
+    }
+  ],
+  "tile_size": [
+    {
+      "params": {
+        "keep": 0.3,
+        "tokens": 30,
+        "tile": 32
+      },
+      "dense_ms": 9.229,
+      "tile_ms": 5.22,
+      "stream_ms": 3.315,
+      "speedup": 1.768007662835249,
+      "rel_error": 0.2459,
+      "bytes_ratio": 0.296875,
+      "io_bytes_per_token": 497664,
+      "cache_hits": 870,
+      "cache_misses": 270
+    },
+    {
+      "params": {
+        "keep": 0.3,
+        "tokens": 30,
+        "tile": 64
+      },
+      "dense_ms": 10.97,
+      "tile_ms": 3.228,
+      "stream_ms": 3.342,
+      "speedup": 3.398389095415118,
+      "rel_error": 0.2459,
+      "bytes_ratio": 0.296875,
+      "io_bytes_per_token": 552960,
+      "cache_hits": 420,
+      "cache_misses": 150
+    },
+    {
+      "params": {
+        "keep": 0.3,
+        "tokens": 30,
+        "tile": 128
+      },
+      "dense_ms": 9.853,
+      "tile_ms": 3.285,
+      "stream_ms": 3.407,
+      "speedup": 2.9993911719939117,
+      "rel_error": 0.236,
+      "bytes_ratio": 0.3125,
+      "io_bytes_per_token": 663552,
+      "cache_hits": 210,
+      "cache_misses": 90
+    },
+    {
+      "params": {
+        "keep": 0.3,
+        "tokens": 30,
+        "tile": 256
+      },
+      "dense_ms": 8.467,
+      "tile_ms": 3.678,
+      "stream_ms": 3.431,
+      "speedup": 2.302066340402393,
+      "rel_error": 0.236,
+      "bytes_ratio": 0.3125,
+      "io_bytes_per_token": 884736,
+      "cache_hits": 90,
+      "cache_misses": 60
+    },
+    {
+      "params": {
+        "keep": 0.3,
+        "tokens": 30,
+        "tile": 512
+      },
+      "dense_ms": 9.362,
+      "tile_ms": 3.455,
+      "stream_ms": 3.328,
+      "speedup": 2.7096960926193923,
+      "rel_error": 0.2591,
+      "bytes_ratio": 0.25,
+      "io_bytes_per_token": 884736,
+      "cache_hits": 30,
+      "cache_misses": 30
+    }
+  ],
+  "io_threads": [
+    {
+      "params": {
+        "hidden": 2048,
+        "intermediate": 8192,
+        "keep": 0.3,
+        "tokens": 20,
+        "cache_mb": 1,
+        "io_threads": 1
+      },
+      "dense_ms": 38.99,
+      "tile_ms": 9.748,
+      "stream_ms": 16.97,
+      "speedup": 3.9997948297086587,
+      "rel_error": 0.1589,
+      "bytes_ratio": 0.296875,
+      "io_bytes_per_token": 8404992,
+      "cache_hits": 0,
+      "cache_misses": 380
+    },
+    {
+      "params": {
+        "hidden": 2048,
+        "intermediate": 8192,
+        "keep": 0.3,
+        "tokens": 20,
+        "cache_mb": 1,
+        "io_threads": 2
+      },
+      "dense_ms": 37.492,
+      "tile_ms": 14.446,
+      "stream_ms": 18.437,
+      "speedup": 2.5953205039457288,
+      "rel_error": 0.1589,
+      "bytes_ratio": 0.296875,
+      "io_bytes_per_token": 8404992,
+      "cache_hits": 0,
+      "cache_misses": 380
+    },
+    {
+      "params": {
+        "hidden": 2048,
+        "intermediate": 8192,
+        "keep": 0.3,
+        "tokens": 20,
+        "cache_mb": 1,
+        "io_threads": 4
+      },
+      "dense_ms": 36.09,
+      "tile_ms": 9.711,
+      "stream_ms": 13.268,
+      "speedup": 3.716404077849861,
+      "rel_error": 0.1589,
+      "bytes_ratio": 0.296875,
+      "io_bytes_per_token": 8404992,
+      "cache_hits": 0,
+      "cache_misses": 380
+    },
+    {
+      "params": {
+        "hidden": 2048,
+        "intermediate": 8192,
+        "keep": 0.3,
+        "tokens": 20,
+        "cache_mb": 1,
+        "io_threads": 8
+      },
+      "dense_ms": 43.402,
+      "tile_ms": 12.56,
+      "stream_ms": 14.838,
+      "speedup": 3.455573248407643,
+      "rel_error": 0.1589,
+      "bytes_ratio": 0.296875,
+      "io_bytes_per_token": 8404992,
+      "cache_hits": 0,
+      "cache_misses": 380
+    }
+  ],
+  "cache": [
+    {
+      "params": {
+        "hidden": 2048,
+        "intermediate": 8192,
+        "keep": 0.3,
+        "tokens": 20,
+        "cache_mb": 0.5,
+        "io_threads": 4
+      },
+      "dense_ms": 40.703,
+      "tile_ms": 9.794,
+      "stream_ms": 11.67,
+      "speedup": 4.155911782724117,
+      "rel_error": 0.1589,
+      "bytes_ratio": 0.296875,
+      "io_bytes_per_token": 8404992,
+      "cache_hits": 0,
+      "cache_misses": 380
+    },
+    {
+      "params": {
+        "hidden": 2048,
+        "intermediate": 8192,
+        "keep": 0.3,
+        "tokens": 20,
+        "cache_mb": 1,
+        "io_threads": 4
+      },
+      "dense_ms": 34.977,
+      "tile_ms": 9.732,
+      "stream_ms": 13.71,
+      "speedup": 3.594019728729963,
+      "rel_error": 0.1589,
+      "bytes_ratio": 0.296875,
+      "io_bytes_per_token": 8404992,
+      "cache_hits": 0,
+      "cache_misses": 380
+    },
+    {
+      "params": {
+        "hidden": 2048,
+        "intermediate": 8192,
+        "keep": 0.3,
+        "tokens": 20,
+        "cache_mb": 2,
+        "io_threads": 4
+      },
+      "dense_ms": 33.426,
+      "tile_ms": 9.633,
+      "stream_ms": 11.472,
+      "speedup": 3.469947056991592,
+      "rel_error": 0.1589,
+      "bytes_ratio": 0.296875,
+      "io_bytes_per_token": 8404992,
+      "cache_hits": 0,
+      "cache_misses": 380
+    },
+    {
+      "params": {
+        "hidden": 2048,
+        "intermediate": 8192,
+        "keep": 0.3,
+        "tokens": 20,
+        "cache_mb": 4,
+        "io_threads": 4
+      },
+      "dense_ms": 42.342,
+      "tile_ms": 10.398,
+      "stream_ms": 14.399,
+      "speedup": 4.0721292556260815,
+      "rel_error": 0.1589,
+      "bytes_ratio": 0.296875,
+      "io_bytes_per_token": 6193152,
+      "cache_hits": 100,
+      "cache_misses": 280
+    },
+    {
+      "params": {
+        "hidden": 2048,
+        "intermediate": 8192,
+        "keep": 0.3,
+        "tokens": 20,
+        "cache_mb": 8,
+        "io_threads": 4
+      },
+      "dense_ms": 33.809,
+      "tile_ms": 9.773,
+      "stream_ms": 13.525,
+      "speedup": 3.4594290391896036,
+      "rel_error": 0.1589,
+      "bytes_ratio": 0.296875,
+      "io_bytes_per_token": 2211840,
+      "cache_hits": 280,
+      "cache_misses": 100
+    },
+    {
+      "params": {
+        "hidden": 2048,
+        "intermediate": 8192,
+        "keep": 0.3,
+        "tokens": 20,
+        "cache_mb": 16,
+        "io_threads": 4
+      },
+      "dense_ms": 34.378,
+      "tile_ms": 13.363,
+      "stream_ms": 13.275,
+      "speedup": 2.572625907356133,
+      "rel_error": 0.1589,
+      "bytes_ratio": 0.296875,
+      "io_bytes_per_token": 1769472,
+      "cache_hits": 300,
+      "cache_misses": 80
+    }
+  ]
+}

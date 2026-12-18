@@ -1,0 +1,356 @@
+//! TileGGUF prototype CLI.
+//!
+//! Goal: maximum efficiency from the whole machine at once — CPU, GPU,
+//! RAM and SSD combined in one adaptive scheduler, instead of separate
+//! worlds where one side idles while the other works.
+//!
+//! Commands:
+//!   tilegguf probe [--calibrate]     hardware: CPU/SIMD, RAM, GPU, SSD
+//!   tilegguf inspect <model.gguf>    real GGUF tensor/role sizes
+//!   tilegguf plan [options]          unified placement + tok/s estimate
+//!   tilegguf bench [options]         built-in benchmark tool
+//!   tilegguf gui [--port 8787]       localhost browser GUI
+//!   tilegguf demo                    probe + example plans + quick bench
+
+mod bench;
+mod gguf;
+mod gui;
+mod hw;
+mod plan;
+
+use bench::{run_bench, BenchConfig};
+use hw::{calibrate_ram_bandwidth, fmt_bytes, probe};
+use plan::{plan, PlanInput};
+use std::path::Path;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(|s| s.as_str()).unwrap_or("demo");
+    let rest = &args[args.len().min(1)..];
+    match cmd {
+        "probe" => cmd_probe(rest),
+        "inspect" => cmd_inspect(rest),
+        "plan" => cmd_plan(rest),
+        "bench" => cmd_bench(rest),
+        "gui" => {
+            let port = flag(rest, "--port", 8787.0) as u16;
+            if let Err(e) = gui::serve(port) {
+                eprintln!("GUI failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        "demo" => {
+            cmd_probe(&[]);
+            println!();
+            cmd_plan(&[]);
+            println!();
+            cmd_bench(&[]);
+        }
+        "-h" | "--help" | "help" => print_help(),
+        other => {
+            eprintln!("unknown command: {other}\n");
+            print_help();
+            std::process::exit(2);
+        }
+    }
+}
+
+fn print_help() {
+    println!(
+        "TileGGUF — unified CPU/GPU/RAM/SSD access structure for GGUF models\n\n\
+         USAGE:\n  tilegguf probe [--calibrate]\n  tilegguf inspect <model.gguf>\n  \
+         tilegguf plan [--model-gb 4.9] [--kv-gb 1] [--vram-gb 8] [--ram-gb 16]\n                \
+         [--gpu-bw 300] [--ram-bw 40] [--ssd-bw 5] [--skip 0.7]\n  \
+         tilegguf bench [--hidden 1024] [--intermediate 4096] [--tile 128]\n                 \
+         [--tokens 30] [--keep 0.3] [--threads 4] [--io-threads 4]\n                 \
+         [--cache-mb 2] [--json]\n  tilegguf gui [--port 8787]\n  tilegguf demo"
+    );
+}
+
+fn flag(args: &[String], name: &str, default: f64) -> f64 {
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        if a == name {
+            if let Some(v) = iter.next() {
+                if let Ok(parsed) = v.parse::<f64>() {
+                    return parsed;
+                }
+            }
+        }
+        if let Some(v) = a.strip_prefix(&format!("{name}=")) {
+            if let Ok(parsed) = v.parse::<f64>() {
+                return parsed;
+            }
+        }
+    }
+    default
+}
+
+fn has_flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
+}
+
+fn cmd_probe(args: &[String]) {
+    let hw = probe();
+    println!("== Hardware ==");
+    println!("CPU threads      : {}", hw.cpu_threads);
+    println!("SIMD             : {}", hw.simd.join(", "));
+    println!("RAM total        : {}", fmt_bytes(hw.ram_total));
+    println!("RAM available    : {}", fmt_bytes(hw.ram_available));
+    println!("Storage free     : {}", fmt_bytes(hw.storage_free));
+    if hw.gpus.is_empty() {
+        println!("GPU              : none detected (set TILEGGUF_VRAM_MB to simulate)");
+    } else {
+        for g in &hw.gpus {
+            println!(
+                "GPU              : {} (VRAM free {} / {})",
+                g.name,
+                fmt_bytes(g.vram_free),
+                fmt_bytes(g.vram_total)
+            );
+        }
+    }
+    if has_flag(args, "--calibrate") {
+        let bw = calibrate_ram_bandwidth(hw.cpu_threads);
+        println!("RAM bandwidth    : {bw:.1} GB/s measured (streaming read)");
+        println!("                   CPU decode ceiling ≈ bandwidth / model size");
+    }
+}
+
+fn cmd_inspect(args: &[String]) {
+    let Some(path) = args.first() else {
+        eprintln!("usage: tilegguf inspect <model.gguf>");
+        std::process::exit(2);
+    };
+    match gguf::parse(Path::new(path)) {
+        Ok(g) => {
+            println!("== GGUF v{} ==", g.version);
+            if let Some(v) = g.meta("general.name") {
+                println!("name             : {v}");
+            }
+            if let Some(v) = g.meta("general.architecture") {
+                println!("architecture     : {v}");
+            }
+            println!("tensors          : {}", g.tensors.len());
+            println!("file size        : {}", fmt_bytes(g.file_size));
+            println!("tensor bytes     : {}", fmt_bytes(g.total_tensor_bytes()));
+            println!("alignment        : {}", g.alignment);
+            println!("data starts at   : {}", g.data_start);
+            let total = g.total_tensor_bytes().max(1) as f64;
+            for role in ["ffn", "attention", "embedding", "lm_head", "norm", "other"] {
+                let bytes = g.role_bytes(role);
+                if bytes > 0 {
+                    println!(
+                        "  {role:<12} {:>10}  ({:.1}%)",
+                        fmt_bytes(bytes),
+                        bytes as f64 / total * 100.0
+                    );
+                }
+            }
+            let mut largest: Vec<_> = g.tensors.iter().collect();
+            largest.sort_by_key(|t| std::cmp::Reverse(t.bytes().unwrap_or(0)));
+            println!("largest tensors:");
+            for t in largest.iter().take(8) {
+                println!(
+                    "  {:<40} {:<8} {:?} {} @{}",
+                    t.name,
+                    t.type_name(),
+                    t.dims,
+                    t.bytes().map(fmt_bytes).unwrap_or_else(|| "?".into()),
+                    t.offset
+                );
+            }
+            let ffn = g.role_bytes("ffn") as f64 / total;
+            println!(
+                "\nPlanner hint: --model-gb {:.2} --ffn {:.2}",
+                g.total_tensor_bytes() as f64 / 1e9,
+                ffn
+            );
+        }
+        Err(e) => {
+            eprintln!("inspect failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_plan(args: &[String]) {
+    let hw = probe();
+    let probed_vram: u64 = hw.gpus.iter().map(|g| g.vram_free).sum();
+    let vram_gb = flag(args, "--vram-gb", -1.0);
+    let ram_gb = flag(args, "--ram-gb", 0.0);
+    let input = PlanInput {
+        model_bytes: (flag(args, "--model-gb", 4.9) * 1e9) as u64,
+        kv_bytes: (flag(args, "--kv-gb", 1.0) * 1e9) as u64,
+        ffn_fraction: flag(args, "--ffn", 0.7),
+        ram_available: if ram_gb > 0.0 {
+            (ram_gb * 1024.0 * 1024.0 * 1024.0) as u64
+        } else {
+            hw.ram_available
+        },
+        vram_free: if vram_gb >= 0.0 {
+            (vram_gb * 1e9) as u64
+        } else {
+            probed_vram
+        },
+        gpu_bandwidth_gbs: flag(args, "--gpu-bw", 300.0),
+        ram_bandwidth_gbs: flag(args, "--ram-bw", 40.0),
+        ssd_bandwidth_gbs: flag(args, "--ssd-bw", 5.0),
+    };
+    let skip = flag(args, "--skip", 0.7);
+    let p = plan(&input, skip);
+    println!("== Unified placement plan ==");
+    println!("mode             : {}", p.mode.label());
+    println!("GPU VRAM tiles   : {}", fmt_bytes(p.gpu_bytes));
+    println!("RAM tiles        : {}", fmt_bytes(p.ram_bytes));
+    println!("SSD streamed     : {}", fmt_bytes(p.ssd_bytes));
+    println!(
+        "RAM reserved     : {} (headroom + KV)",
+        fmt_bytes(p.ram_reserved)
+    );
+    println!(
+        "work share       : GPU {:.0}% / CPU {:.0}% (parallel, not separate)",
+        p.gpu_work_share * 100.0,
+        p.cpu_work_share * 100.0
+    );
+    println!("est. tok/s dense : {:.1}", p.est_tok_s_dense);
+    println!(
+        "est. tok/s tile  : {:.1}  (skip {:.0}% of FFN bytes)",
+        p.est_tok_s_tile,
+        skip * 100.0
+    );
+    for note in &p.notes {
+        println!("- {note}");
+    }
+    println!(
+        "- Reads are parallel across tiers and IO threads; SSD tiles prefetch while compute runs."
+    );
+}
+
+/// Experiment conclusion: thread count past the physical-core sweet spot
+/// stops helping (shared VM: 2 beat 4). So `--threads 0` auto-tunes by
+/// timing a short bench at several thread counts and keeping the best.
+fn auto_tune_threads(mut cfg: BenchConfig) -> BenchConfig {
+    let max = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let mut best = (f64::MAX, 1usize);
+    for threads in [1, 2, 4, 8, 16] {
+        if threads > max * 2 {
+            break;
+        }
+        let trial = BenchConfig {
+            threads,
+            tokens: cfg.tokens.min(10),
+            ..cfg.clone()
+        };
+        let report = run_bench(&trial);
+        let tile_ms = report
+            .rows
+            .get(1)
+            .map(|r| r.ms_per_token)
+            .unwrap_or(f64::MAX);
+        eprintln!("auto-tune: threads {threads} -> tile {tile_ms:.2} ms/token");
+        if tile_ms < best.0 {
+            best = (tile_ms, threads);
+        }
+    }
+    cfg.threads = best.1;
+    eprintln!("auto-tune: chose {} threads", best.1);
+    cfg
+}
+
+fn cmd_bench(args: &[String]) {
+    let cfg = BenchConfig {
+        hidden: flag(args, "--hidden", 1024.0) as usize,
+        intermediate: flag(args, "--intermediate", 4096.0) as usize,
+        tile_neurons: flag(args, "--tile", 128.0) as usize,
+        tokens: flag(args, "--tokens", 30.0) as usize,
+        keep_fraction: flag(args, "--keep", 0.3),
+        threads: flag(args, "--threads", 4.0) as usize,
+        io_threads: flag(args, "--io-threads", 4.0) as usize,
+        cache_bytes: (flag(args, "--cache-mb", 2.0) * 1024.0 * 1024.0) as u64,
+    };
+    let cfg = if cfg.threads == 0 {
+        auto_tune_threads(cfg)
+    } else {
+        cfg
+    };
+    let report = run_bench(&cfg);
+    if has_flag(args, "--json") {
+        let rows: Vec<String> = report
+            .rows
+            .iter()
+            .map(|r| {
+                format!(
+                    "{{\"mode\":\"{}\",\"ms_per_token\":{:.3},\"tok_s\":{:.2},\"bytes_per_token\":{},\"io_bytes_per_token\":{},\"cache_hits\":{},\"cache_misses\":{},\"rel_error\":{:.4}}}",
+                    r.mode, r.ms_per_token, r.tok_s, r.bytes_per_token,
+                    r.io_bytes_per_token, r.cache_hits, r.cache_misses, r.rel_error
+                )
+            })
+            .collect();
+        println!(
+            "{{\"hidden\":{},\"tiles\":{},\"tile_bytes\":{},\"model_bytes\":{},\"pinned_ram\":{},\"rows\":[{}]}}",
+            report.config.hidden,
+            report.tiles,
+            report.tile_bytes,
+            report.model_bytes,
+            report.pinned_ram,
+            rows.join(",")
+        );
+        return;
+    }
+    println!("== Benchmark (synthetic FFN, Q4_0 tiles) ==");
+    println!(
+        "hidden {} · intermediate {} · {} tiles × {} · model {} · keep {:.0}% · threads {} · io-threads {} · cache {}",
+        cfg.hidden,
+        cfg.intermediate,
+        report.tiles,
+        fmt_bytes(report.tile_bytes as u64),
+        fmt_bytes(report.model_bytes),
+        cfg.keep_fraction * 100.0,
+        cfg.threads,
+        cfg.io_threads,
+        fmt_bytes(cfg.cache_bytes)
+    );
+    println!(
+        "RAM pinned (mlock): {}",
+        if report.pinned_ram {
+            "yes"
+        } else {
+            "no (limit/permission — still RAM resident)"
+        }
+    );
+    println!(
+        "{:<16} {:>10} {:>9} {:>13} {:>13} {:>10}",
+        "mode", "ms/token", "tok/s", "bytes/token", "SSD IO/token", "rel.err"
+    );
+    for r in &report.rows {
+        println!(
+            "{:<16} {:>10.2} {:>9.1} {:>13} {:>13} {:>10.4}",
+            r.mode,
+            r.ms_per_token,
+            r.tok_s,
+            fmt_bytes(r.bytes_per_token),
+            fmt_bytes(r.io_bytes_per_token),
+            r.rel_error
+        );
+    }
+    if let (Some(dense), Some(tile)) = (report.rows.first(), report.rows.get(1)) {
+        if tile.ms_per_token > 0.0 {
+            println!(
+                "tile-ram speedup vs dense: {:.2}x (bytes/token {:.0}% of dense)",
+                dense.ms_per_token / tile.ms_per_token,
+                tile.bytes_per_token as f64 / dense.bytes_per_token as f64 * 100.0
+            );
+        }
+    }
+    if report.cache_thrash {
+        println!(
+            "WARNING: SSD cache {} < hot-core working set {} — cache thrashes, every selected tile re-reads from SSD. Raise --cache-mb.",
+            fmt_bytes(cfg.cache_bytes),
+            fmt_bytes(report.hot_core_bytes)
+        );
+    }
+    println!("Note: synthetic power-law FFN — structure proof, not model quality.");
+}

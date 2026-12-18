@@ -1,0 +1,97 @@
+# TileGGUF experiment results (v0.1 prototype)
+
+Date: 2026-12-18. Machine: shared VM, 4 vCPU (AVX-512), 7.8 GiB RAM,
+no GPU. Timings are medians of 3 runs; a shared VM is noisy, so treat
+absolute numbers as directional and ratios as the signal. The "SSD"
+tier reads a temp file that the OS page-caches, so streaming numbers
+show cache/parallel-read behavior, not cold NVMe bandwidth. The FFN is
+synthetic with a power-law neuron-importance profile: this proves the
+structure/kernel, not real-model quality.
+
+Reproduce: `python3 experiments/run_experiments.py` (raw data in
+`experiments/raw.json`).
+
+## 1. Keep fraction: speed vs error tradeoff
+
+hidden 1024, intermediate 4096, tile 128 neurons, 4 threads.
+
+| keep | speedup vs dense | rel. error | bytes/token |
+|------|------------------|------------|-------------|
+| 10%  | 7.66x | 0.371 | 9% |
+| 20%  | 3.43x | 0.292 | 19% |
+| 30%  | 3.38x | 0.236 | 31% |
+| 40%  | 2.48x | 0.195 | 41% |
+| 50%  | 1.57x | 0.177 | 50% |
+| 70%  | 1.28x | 0.122 | 69% |
+| 100% | 0.86x | 0.000 | 100% |
+
+Conclusion: bytes avoided convert to speed roughly proportionally,
+confirming decode is bandwidth-bound and tile skipping attacks the
+right term. Static hot-tile selection alone leaves large error; the
+next build step is the per-token screening predictor, judged against
+this curve. Keep=100% being slower than dense shows selection/thread
+chunking overhead is real and must stay small.
+
+## 2. Compute threads: more is not always faster
+
+keep 30%: 1 thread dense 13.93 ms / tile 4.29 ms; 2 threads 9.19 /
+3.19 ms; 4 threads 9.29 / 3.61 ms.
+
+Conclusion: on this 4-vCPU shared VM, 2 threads beat 4. The runtime
+must auto-tune thread count on the actual machine instead of assuming
+cores = speed. Implemented: `tilegguf bench --threads 0` auto-tunes.
+
+## 3. Tile size: 64–128 neurons is the sweet spot
+
+keep 30%: tile 32 → 1.77x, 64 → 3.40x, 128 → 3.00x, 256 → 2.30x,
+512 → 2.71x (error 0.236–0.259 across sizes).
+
+Conclusion: very small tiles drown in selection/scheduling overhead;
+very large tiles waste bytes on cold neurons inside a selected tile.
+Default stays 128, 64 worth testing on real models.
+
+## 4. Parallel SSD reads beat serial reads
+
+Bigger synthetic model (hidden 2048, intermediate 8192), 1 MB cache
+forcing misses, 8.40 MB IO/token:
+
+| io-threads | stream ms/token |
+|------------|-----------------|
+| 1 (serial) | 16.97 |
+| 2 | 18.44 |
+| 4 | 13.27 |
+| 8 | 14.84 |
+
+Conclusion: parallel reads (4 IO threads) cut streaming time ~22%
+vs serial, even with page-cached reads; 8 threads regress from CPU
+contention with compute threads. Default io-threads = 4. On cold
+NVMe the latency-hiding win should be larger; verify on real hardware.
+
+## 5. SSD cache must hold the hot core, or it thrashes completely
+
+Same bigger model, selected working set ≈ 19 tiles, hot core ≈ 15
+tiles ≈ 6.6 MB:
+
+| cache | IO/token | hits | misses |
+|-------|----------|------|--------|
+| 0.5–2 MB | 8.40 MB | 0 | 380 |
+| 4 MB | 6.19 MB | 100 | 280 |
+| 8 MB | 2.21 MB | 280 | 100 |
+| 16 MB | 1.77 MB | 300 | 80 |
+
+Conclusion: below the hot-core working set the LRU cache gets zero
+hits — every token evicts what the next token needs. Cache sizing is
+not a smooth knob; it is a cliff. The planner must size the RAM cache
+to the hot core first, and the benchmark now warns on thrash
+(`cache_thrash` in the report).
+
+## Build decisions taken from these results
+
+1. Auto-tune compute threads (`--threads 0`); never assume core count.
+2. Default io-threads 4 for parallel SSD tile reads.
+3. Default tile size 128 neurons (64 as alternate to test on real GGUF).
+4. Cache-thrash detection + warning; planner reserves hot-core RAM first.
+5. Next: screening predictor to beat the static-selection error curve,
+   then real-GGUF conversion + perplexity measurement. GPU kernel and
+   CPU/GPU tile split need Hamza's GPU machine to validate — the
+   planner already computes the unified split.

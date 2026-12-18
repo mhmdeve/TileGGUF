@@ -1,0 +1,312 @@
+//! Localhost browser GUI. No external dependencies: a tiny HTTP server
+//! on 127.0.0.1 serving an embedded dashboard plus JSON APIs for the
+//! hardware probe, the unified placement planner, and the benchmark.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+
+use crate::bench::{run_bench, BenchConfig};
+use crate::hw::{fmt_bytes, probe};
+use crate::plan::{plan, PlanInput};
+
+pub fn serve(port: u16) -> std::io::Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    println!("TileGGUF GUI: http://127.0.0.1:{port}/  (Ctrl+C to stop)");
+    for stream in listener.incoming() {
+        match stream {
+            Ok(mut s) => {
+                let _ = handle(&mut s);
+            }
+            Err(e) => eprintln!("accept error: {e}"),
+        }
+    }
+    Ok(())
+}
+
+fn handle(stream: &mut std::net::TcpStream) -> std::io::Result<()> {
+    let mut buf = [0u8; 8192];
+    let n = stream.read(&mut buf)?;
+    let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+    let path = request
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/")
+        .to_string();
+
+    let (content_type, body) = route(&path);
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes())?;
+    stream.flush()
+}
+
+fn route(path: &str) -> (&'static str, String) {
+    let (route, query) = match path.split_once('?') {
+        Some((r, q)) => (r, q),
+        None => (path, ""),
+    };
+    match route {
+        "/" => ("text/html; charset=utf-8", INDEX_HTML.to_string()),
+        "/api/probe" => ("application/json", probe_json()),
+        "/api/plan" => ("application/json", plan_json(query)),
+        "/api/bench" => ("application/json", bench_json(query)),
+        _ => ("application/json", "{\"error\":\"not found\"}".to_string()),
+    }
+}
+
+fn param(query: &str, key: &str, default: f64) -> f64 {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                if let Ok(parsed) = v.parse::<f64>() {
+                    return parsed;
+                }
+            }
+        }
+    }
+    default
+}
+
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn probe_json() -> String {
+    let hw = probe();
+    let gpus: Vec<String> = hw
+        .gpus
+        .iter()
+        .map(|g| {
+            format!(
+                "{{\"name\":\"{}\",\"vram_total\":{},\"vram_free\":{},\"vram_free_h\":\"{}\"}}",
+                esc(&g.name),
+                g.vram_total,
+                g.vram_free,
+                fmt_bytes(g.vram_free)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"cpu_threads\":{},\"simd\":[{}],\"ram_total\":{},\"ram_total_h\":\"{}\",\"ram_available\":{},\"ram_available_h\":\"{}\",\"storage_free_h\":\"{}\",\"gpus\":[{}]}}",
+        hw.cpu_threads,
+        hw.simd
+            .iter()
+            .map(|s| format!("\"{}\"", esc(s)))
+            .collect::<Vec<_>>()
+            .join(","),
+        hw.ram_total,
+        fmt_bytes(hw.ram_total),
+        hw.ram_available,
+        fmt_bytes(hw.ram_available),
+        fmt_bytes(hw.storage_free),
+        gpus.join(",")
+    )
+}
+
+fn plan_json(query: &str) -> String {
+    let hw = probe();
+    let gib = 1024f64 * 1024.0 * 1024.0;
+    let vram_free = hw.gpus.iter().map(|g| g.vram_free).sum::<u64>();
+    let input = PlanInput {
+        model_bytes: (param(query, "model_gb", 4.9) * 1e9) as u64,
+        kv_bytes: (param(query, "kv_gb", 1.0) * 1e9) as u64,
+        ffn_fraction: param(query, "ffn", 0.7),
+        ram_available: param(query, "ram_gb", 0.0).mul_add(gib, 0.0).max(0.0) as u64,
+        vram_free: if param(query, "vram_gb", -1.0) >= 0.0 {
+            (param(query, "vram_gb", 0.0) * 1e9) as u64
+        } else {
+            vram_free
+        },
+        gpu_bandwidth_gbs: param(query, "gpu_bw", 300.0),
+        ram_bandwidth_gbs: param(query, "ram_bw", 40.0),
+        ssd_bandwidth_gbs: param(query, "ssd_bw", 5.0),
+    };
+    let input = if input.ram_available == 0 {
+        PlanInput {
+            ram_available: hw.ram_available,
+            ..input
+        }
+    } else {
+        input
+    };
+    let skip = param(query, "skip", 0.7);
+    let p = plan(&input, skip);
+    let notes: Vec<String> = p.notes.iter().map(|n| format!("\"{}\"", esc(n))).collect();
+    format!(
+        "{{\"mode\":\"{}\",\"gpu_bytes\":{},\"ram_bytes\":{},\"ssd_bytes\":{},\"gpu_h\":\"{}\",\"ram_h\":\"{}\",\"ssd_h\":\"{}\",\"gpu_share\":{:.3},\"cpu_share\":{:.3},\"tok_s_dense\":{:.2},\"tok_s_tile\":{:.2},\"notes\":[{}]}}",
+        p.mode.label(),
+        p.gpu_bytes,
+        p.ram_bytes,
+        p.ssd_bytes,
+        fmt_bytes(p.gpu_bytes),
+        fmt_bytes(p.ram_bytes),
+        fmt_bytes(p.ssd_bytes),
+        p.gpu_work_share,
+        p.cpu_work_share,
+        p.est_tok_s_dense,
+        p.est_tok_s_tile,
+        notes.join(",")
+    )
+}
+
+fn bench_json(query: &str) -> String {
+    let cfg = BenchConfig {
+        hidden: param(query, "hidden", 1024.0) as usize,
+        intermediate: param(query, "intermediate", 4096.0) as usize,
+        tile_neurons: param(query, "tile", 128.0) as usize,
+        tokens: (param(query, "tokens", 20.0) as usize).clamp(1, 200),
+        keep_fraction: param(query, "keep", 0.3).clamp(0.05, 1.0),
+        threads: (param(query, "threads", 4.0) as usize).clamp(1, 64),
+        cache_bytes: (param(query, "cache_mb", 2.0) * 1024.0 * 1024.0) as u64,
+        io_threads: (param(query, "io_threads", 4.0) as usize).clamp(1, 64),
+    };
+    if cfg.hidden % 32 != 0 || cfg.intermediate % cfg.tile_neurons != 0 || cfg.tile_neurons == 0 {
+        return "{\"error\":\"hidden must be multiple of 32; intermediate multiple of tile\"}"
+            .to_string();
+    }
+    let report = run_bench(&cfg);
+    let rows: Vec<String> = report
+        .rows
+        .iter()
+        .map(|r| {
+            format!(
+                "{{\"mode\":\"{}\",\"ms_per_token\":{:.3},\"tok_s\":{:.2},\"bytes_per_token\":{},\"io_bytes_per_token\":{},\"cache_hits\":{},\"cache_misses\":{},\"rel_error\":{:.4}}}",
+                r.mode,
+                r.ms_per_token,
+                r.tok_s,
+                r.bytes_per_token,
+                r.io_bytes_per_token,
+                r.cache_hits,
+                r.cache_misses,
+                r.rel_error
+            )
+        })
+        .collect();
+    format!(
+        "{{\"tiles\":{},\"tile_bytes\":{},\"model_bytes\":{},\"model_h\":\"{}\",\"pinned_ram\":{},\"rows\":[{}]}}",
+        report.tiles,
+        report.tile_bytes,
+        report.model_bytes,
+        fmt_bytes(report.model_bytes),
+        report.pinned_ram,
+        rows.join(",")
+    )
+}
+
+const INDEX_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TileGGUF — unified CPU/GPU/RAM/SSD</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b0f17;color:#e6edf3}
+header{padding:20px 24px;border-bottom:1px solid #1e293b;display:flex;flex-wrap:wrap;gap:12px;align-items:baseline}
+h1{font-size:22px;margin:0} .sub{color:#94a3b8;font-size:13px}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:16px;padding:20px 24px;max-width:1400px;margin:0 auto}
+.card{background:#111827;border:1px solid #1e293b;border-radius:14px;padding:16px}
+.card h2{font-size:15px;margin:0 0 12px;color:#7dd3fc}
+.kv{display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px dashed #1e293b;font-size:13px}
+.kv b{font-weight:600}
+label{display:block;font-size:12px;color:#94a3b8;margin:10px 0 4px}
+input[type=range]{width:100%} input[type=number]{width:90px;background:#0b0f17;color:#e6edf3;border:1px solid #334155;border-radius:8px;padding:5px 8px}
+.val{color:#e6edf3;font-weight:600}
+.bar{display:flex;height:26px;border-radius:8px;overflow:hidden;margin:12px 0 6px;background:#1e293b}
+.bar div{display:flex;align-items:center;justify-content:center;font-size:11px;min-width:0;white-space:nowrap;overflow:hidden}
+.gpu{background:#0ea5e9}.ram{background:#22c55e}.ssd{background:#f59e0b;color:#111}
+.big{font-size:26px;font-weight:700}.unit{color:#94a3b8;font-size:12px}
+.row{display:flex;gap:20px;flex-wrap:wrap;margin-top:8px}
+button{background:#0ea5e9;color:#fff;border:0;border-radius:10px;padding:10px 16px;font-weight:600;cursor:pointer}
+button:disabled{opacity:.5}
+table{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:12px}
+th,td{text-align:right;padding:6px 6px;border-bottom:1px solid #1e293b}th:first-child,td:first-child{text-align:left}
+.note{font-size:12px;color:#94a3b8;margin:4px 0}
+.mode{font-size:16px;font-weight:700;color:#7dd3fc}
+</style></head><body>
+<header><h1>TileGGUF</h1><span class="sub">one scheduler over CPU + GPU + RAM + SSD — placement adapts to what is available, max combined power</span></header>
+<main>
+<section class="card"><h2>Hardware (live probe)</h2><div id="hw">loading…</div></section>
+
+<section class="card"><h2>Unified placement planner</h2>
+<label>Model size <span class="val" id="model_gb_v"></span> GB</label>
+<input type="range" id="model_gb" min="0.5" max="80" step="0.1" value="4.9">
+<label>KV cache <span class="val" id="kv_gb_v"></span> GB</label>
+<input type="range" id="kv_gb" min="0" max="16" step="0.25" value="1">
+<label>Free VRAM <span class="val" id="vram_gb_v"></span> GB (0 = CPU only)</label>
+<input type="range" id="vram_gb" min="0" max="48" step="0.5" value="8">
+<label>Available RAM <span class="val" id="ram_gb_v"></span> GiB</label>
+<input type="range" id="ram_gb" min="2" max="128" step="1" value="16">
+<label>Tile skip (FFN bytes avoided) <span class="val" id="skip_v"></span></label>
+<input type="range" id="skip" min="0" max="0.9" step="0.05" value="0.7">
+<div class="mode" id="plan_mode">—</div>
+<div class="bar"><div class="gpu" id="bar_gpu"></div><div class="ram" id="bar_ram"></div><div class="ssd" id="bar_ssd"></div></div>
+<div class="row">
+<div><div class="big" id="tok_dense">–</div><div class="unit">est. tok/s dense</div></div>
+<div><div class="big" id="tok_tile">–</div><div class="unit">est. tok/s tile-skip</div></div>
+<div><div class="big" id="share">–</div><div class="unit">GPU / CPU work share</div></div>
+</div><div id="plan_notes"></div></section>
+
+<section class="card"><h2>Built-in benchmark (synthetic FFN tiles)</h2>
+<label>Keep fraction <span class="val" id="keep_v"></span></label>
+<input type="range" id="keep" min="0.1" max="1" step="0.05" value="0.3">
+<label>Threads <input type="number" id="threads" value="4" min="1" max="64">
+&nbsp; SSD cache MB <input type="number" id="cache_mb" value="2" min="0" max="1024">
+&nbsp; IO threads (parallel SSD reads) <input type="number" id="io_threads" value="4" min="1" max="64"></label>
+<p><button id="run_bench">Run benchmark</button> <span class="note" id="bench_meta"></span></p>
+<table><thead><tr><th>mode</th><th>ms/token</th><th>tok/s</th><th>bytes/token</th><th>SSD IO/token</th><th>rel. error</th></tr></thead>
+<tbody id="bench_rows"><tr><td colspan="6" class="note">not run yet</td></tr></tbody></table>
+<p class="note">Synthetic power-law FFN, Q4_0 tiles. Structure/kernel proof only — real quality needs a real GGUF perplexity test.</p>
+</section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const fmtB=n=>n>=1e9?(n/1e9).toFixed(2)+' GB':n>=1e6?(n/1e6).toFixed(1)+' MB':n>=1e3?(n/1e3).toFixed(1)+' KB':n+' B';
+async function loadHw(){
+  const h=await (await fetch('/api/probe')).json();
+  let rows=[['CPU threads',h.cpu_threads],['SIMD',h.simd.join(', ')],
+    ['RAM total',h.ram_total_h],['RAM available',h.ram_available_h],
+    ['Storage free',h.storage_free_h]];
+  if(h.gpus.length) h.gpus.forEach(g=>rows.push(['GPU',g.name+' · free '+g.vram_free_h]));
+  else rows.push(['GPU','none detected (planner can simulate one)']);
+  $('hw').innerHTML=rows.map(r=>`<div class="kv"><span>${r[0]}</span><b>${r[1]}</b></div>`).join('');
+}
+function syncLabels(){
+  for(const id of ['model_gb','kv_gb','vram_gb','ram_gb']) $(id+'_v').textContent=$(id).value;
+  $('skip_v').textContent=Math.round($('skip').value*100)+'%';
+  $('keep_v').textContent=Math.round($('keep').value*100)+'%';
+}
+let planTimer;
+async function loadPlan(){
+  syncLabels();
+  const q=new URLSearchParams({model_gb:$('model_gb').value,kv_gb:$('kv_gb').value,
+    vram_gb:$('vram_gb').value,ram_gb:$('ram_gb').value,skip:$('skip').value});
+  const p=await (await fetch('/api/plan?'+q)).json();
+  $('plan_mode').textContent=p.mode;
+  const total=Math.max(1,p.gpu_bytes+p.ram_bytes+p.ssd_bytes);
+  const set=(id,bytes,label)=>{const el=$(id);el.style.width=(bytes/total*100)+'%';
+    el.textContent=bytes>0?label+' '+fmtB(bytes):'';};
+  set('bar_gpu',p.gpu_bytes,'GPU');set('bar_ram',p.ram_bytes,'RAM');set('bar_ssd',p.ssd_bytes,'SSD');
+  $('tok_dense').textContent=p.tok_s_dense.toFixed(1);
+  $('tok_tile').textContent=p.tok_s_tile.toFixed(1);
+  $('share').textContent=Math.round(p.gpu_share*100)+'% / '+Math.round(p.cpu_share*100)+'%';
+  $('plan_notes').innerHTML=p.notes.map(n=>`<p class="note">• ${n}</p>`).join('');
+}
+for(const id of ['model_gb','kv_gb','vram_gb','ram_gb','skip'])
+  $(id).addEventListener('input',()=>{clearTimeout(planTimer);planTimer=setTimeout(loadPlan,120);});
+$('keep').addEventListener('input',syncLabels);
+$('run_bench').addEventListener('click',async()=>{
+  const btn=$('run_bench');btn.disabled=true;btn.textContent='running…';
+  try{
+    const q=new URLSearchParams({keep:$('keep').value,threads:$('threads').value,cache_mb:$('cache_mb').value,io_threads:$('io_threads').value});
+    const b=await (await fetch('/api/bench?'+q)).json();
+    $('bench_meta').textContent=`${b.tiles} tiles · model ${b.model_h} · RAM pinned: ${b.pinned_ram}`;
+    $('bench_rows').innerHTML=b.rows.map(r=>`<tr><td>${r.mode}</td><td>${r.ms_per_token.toFixed(2)}</td>
+      <td>${r.tok_s.toFixed(1)}</td><td>${fmtB(r.bytes_per_token)}</td>
+      <td>${fmtB(r.io_bytes_per_token)}</td><td>${r.rel_error.toFixed(4)}</td></tr>`).join('');
+  }finally{btn.disabled=false;btn.textContent='Run benchmark';}
+});
+loadHw();loadPlan();
+</script></body></html>"#;
