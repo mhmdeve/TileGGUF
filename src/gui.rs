@@ -28,17 +28,47 @@ pub fn serve(port: u16) -> std::io::Result<()> {
 }
 
 fn handle(stream: &mut std::net::TcpStream) -> std::io::Result<()> {
-    let mut buf = [0u8; 8192];
-    let n = stream.read(&mut buf)?;
-    let request = String::from_utf8_lossy(&buf[..n]).into_owned();
-    let path = request
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    // Read headers, then body per Content-Length.
+    let header_end = loop {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break buf.len();
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 65536 {
+            break buf.len();
+        }
+    };
+    let headers = String::from_utf8_lossy(&buf[..header_end.min(buf.len())]).into_owned();
+    let content_length: usize = headers
+        .lines()
+        .find_map(|l| {
+            l.to_lowercase()
+                .strip_prefix("content-length:")
+                .and_then(|v| v.trim().parse().ok())
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + content_length {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let path = headers
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or("/")
         .to_string();
+    let body_text = String::from_utf8_lossy(&buf[header_end.min(buf.len())..]).into_owned();
 
-    let (content_type, body) = route(&path);
+    let (content_type, body) = route(&path, &body_text);
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -47,7 +77,7 @@ fn handle(stream: &mut std::net::TcpStream) -> std::io::Result<()> {
     stream.flush()
 }
 
-fn route(path: &str) -> (&'static str, String) {
+fn route(path: &str, body: &str) -> (&'static str, String) {
     let (route, query) = match path.split_once('?') {
         Some((r, q)) => (r, q),
         None => (path, ""),
@@ -59,6 +89,11 @@ fn route(path: &str) -> (&'static str, String) {
         "/api/bench" => ("application/json", bench_json(query)),
         "/api/convert/start" => ("application/json", convert_start(query)),
         "/api/convert/status" => ("application/json", convert_status()),
+        "/api/chat/load" => ("application/json", chat_load(body)),
+        "/api/chat/status" => ("application/json", chat_status()),
+        "/api/chat/send" => ("application/json", chat_send(body)),
+        "/api/chat/history" => ("application/json", chat_history()),
+        "/api/chat/clear" => ("application/json", chat_clear()),
         _ => ("application/json", "{\"error\":\"not found\"}".to_string()),
     }
 }
@@ -77,7 +112,19 @@ fn param(query: &str, key: &str, default: f64) -> f64 {
 }
 
 fn esc(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn probe_json() -> String {
@@ -233,9 +280,41 @@ table{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:12px}
 th,td{text-align:right;padding:6px 6px;border-bottom:1px solid #1e293b}th:first-child,td:first-child{text-align:left}
 .note{font-size:12px;color:#94a3b8;margin:4px 0}
 .mode{font-size:16px;font-weight:700;color:#7dd3fc}
+.chat-wrap{display:flex;flex-direction:column;height:560px}
+#chat_msgs{flex:1;overflow-y:auto;padding:8px 2px;display:flex;flex-direction:column;gap:10px}
+.msg{max-width:85%;padding:10px 14px;border-radius:14px;font-size:14px;line-height:1.5;white-space:pre-wrap;word-break:break-word}
+.msg.user{align-self:flex-end;background:#0ea5e9;color:#fff;border-bottom-right-radius:4px}
+.msg.assistant{align-self:flex-start;background:#1e293b;border-bottom-left-radius:4px}
+.msg .meta{display:block;font-size:11px;opacity:.75;margin-top:6px}
+.chat-input{display:flex;gap:8px;margin-top:10px}
+.chat-input textarea{flex:1;background:#0b0f17;color:#e6edf3;border:1px solid #334155;border-radius:12px;padding:10px 12px;font:inherit;font-size:14px;resize:none}
+input[type=text]{background:#0b0f17;color:#e6edf3;border:1px solid #334155;border-radius:8px;padding:7px 10px}
+select{background:#0b0f17;color:#e6edf3;border:1px solid #334155;border-radius:8px;padding:6px}
 </style></head><body>
 <header><h1>TileGGUF</h1><span class="sub">one scheduler over CPU + GPU + RAM + SSD — placement adapts to what is available, max combined power</span></header>
 <main>
+<section class="card" style="grid-column:1/-1"><h2>Chat</h2>
+<div class="chat-wrap">
+<div>
+<label style="margin-top:0">GGUF model path (auto-converts to tiles if needed)</label>
+<div style="display:flex;gap:8px;flex-wrap:wrap">
+<input type="text" id="chat_path" style="flex:1;min-width:260px" placeholder="/home/you/model.gguf">
+<select id="chat_gpu"><option value="1">CPU+GPU</option><option value="0">CPU only</option></select>
+<button id="chat_load">Load model</button>
+<button id="chat_clear" style="background:#334155">New chat</button>
+</div>
+<p class="note" id="chat_status">no model loaded</p>
+</div>
+<div id="chat_msgs"><p class="note">Load a model, then chat here. History is kept on the server.</p></div>
+<div>
+<label>Temperature <input type="number" id="chat_temp" value="0" min="0" max="2" step="0.1">
+&nbsp; Max tokens <input type="number" id="chat_tokens" value="256" min="1" max="2048"></label>
+<div class="chat-input">
+<textarea id="chat_input" rows="2" placeholder="Message… (Enter to send, Shift+Enter for new line)"></textarea>
+<button id="chat_send">Send</button>
+</div>
+</div>
+</div></section>
 <section class="card"><h2>Hardware (live probe)</h2><div id="hw">loading…</div></section>
 
 <section class="card"><h2>Unified placement planner</h2>
@@ -355,6 +434,63 @@ async function pollConvert(){
 }
 setInterval(pollConvert,500);pollConvert();
 loadHw();setInterval(loadHw,5000); // live available RAM/VRAM refresh
+
+const escHtml=t=>t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+function renderHistory(hist){
+  const box=$('chat_msgs');
+  if(!hist.length){box.innerHTML='<p class="note">Load a model, then chat here. History is kept on the server.</p>';return;}
+  box.innerHTML=hist.map(m=>`<div class="msg ${m.role}">${escHtml(m.text)}</div>`).join('');
+  box.scrollTop=box.scrollHeight;
+}
+async function chatStatus(){
+  try{
+    const s=await (await fetch('/api/chat/status')).json();
+    $('chat_status').textContent=(s.loaded?'● '+s.model+' — ':'')+s.message;
+    $('chat_load').disabled=s.loading;
+    $('chat_load').textContent=s.loading?'Loading…':'Load model';
+  }catch(e){}
+}
+$('chat_load').addEventListener('click',async()=>{
+  const body=new URLSearchParams({path:$('chat_path').value,gpu:$('chat_gpu').value});
+  const r=await (await fetch('/api/chat/load',{method:'POST',body})).json();
+  if(r.error) $('chat_status').textContent=r.error;
+  chatStatus();
+});
+$('chat_clear').addEventListener('click',async()=>{
+  await fetch('/api/chat/clear',{method:'POST'});
+  renderHistory([]);
+});
+async function sendChat(){
+  const text=$('chat_input').value.trim();
+  if(!text) return;
+  $('chat_input').value='';
+  const box=$('chat_msgs');
+  if(box.querySelector('.note')) box.innerHTML='';
+  box.innerHTML+=`<div class="msg user">${escHtml(text)}</div>`;
+  box.innerHTML+='<div class="msg assistant" id="chat_typing">thinking…</div>';
+  box.scrollTop=box.scrollHeight;
+  $('chat_send').disabled=true;
+  try{
+    const body=new URLSearchParams({message:text,temp:$('chat_temp').value,tokens:$('chat_tokens').value});
+    const r=await (await fetch('/api/chat/send',{method:'POST',body})).json();
+    if(r.error){$('chat_typing').textContent='Error: '+r.error;}
+    else{
+      renderHistory(r.history);
+      const last=box.lastElementChild;
+      if(last) last.innerHTML+=`<span class="meta">${r.tokens} tokens · ${r.tok_s.toFixed(1)} tok/s</span>`;
+      box.scrollTop=box.scrollHeight;
+    }
+  }catch(e){const t=$('chat_typing');if(t)t.textContent='Error: '+e;}
+  $('chat_send').disabled=false;
+  $('chat_input').focus();
+}
+$('chat_send').addEventListener('click',sendChat);
+$('chat_input').addEventListener('keydown',e=>{
+  if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendChat();}
+});
+(async()=>{chatStatus();setInterval(chatStatus,1000);
+  try{const h=await (await fetch('/api/chat/history')).json();renderHistory(h.history);}catch(e){}
+})();
 </script></body></html>"#;
 
 // ---- Conversion with live progress (GUI panel) ----
@@ -485,5 +621,219 @@ fn convert_status() -> String {
         st.total_layers,
         pct,
         esc(&st.message)
+    )
+}
+
+// ---- Chat: load GGUF (auto-convert to tiles), history, generate ----
+
+struct ChatState {
+    loading: bool,
+    loaded: bool,
+    model_name: String,
+    message: String,
+    history: Vec<(String, String)>, // (role, text)
+}
+
+fn chat_state() -> &'static std::sync::Mutex<ChatState> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<ChatState>> = std::sync::OnceLock::new();
+    STATE.get_or_init(|| {
+        std::sync::Mutex::new(ChatState {
+            loading: false,
+            loaded: false,
+            model_name: String::new(),
+            message: "no model loaded".into(),
+            history: Vec::new(),
+        })
+    })
+}
+
+fn chat_model() -> &'static std::sync::Mutex<Option<crate::engine::Model>> {
+    static MODEL: std::sync::OnceLock<std::sync::Mutex<Option<crate::engine::Model>>> =
+        std::sync::OnceLock::new();
+    MODEL.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn chat_load(body: &str) -> String {
+    let path = param_str(body, "path");
+    let threads = (param(body, "threads", 0.0) as usize).min(64);
+    let gpu = param_str(body, "gpu");
+    if path.is_empty() {
+        return "{\"error\":\"model path required\"}".into();
+    }
+    {
+        let mut st = chat_state().lock().unwrap();
+        if st.loading {
+            return "{\"error\":\"already loading\"}".into();
+        }
+        st.loading = true;
+        st.loaded = false;
+        st.message = "starting".into();
+    }
+    std::thread::spawn(move || {
+        let gguf = std::path::PathBuf::from(&path);
+        let ggt = gguf.with_extension("ggt");
+        let fail = |msg: String| {
+            let mut st = chat_state().lock().unwrap();
+            st.loading = false;
+            st.loaded = false;
+            st.message = msg;
+        };
+        if !gguf.exists() {
+            fail(format!("file not found: {path}"));
+            return;
+        }
+        // Auto-convert to tiles if .ggt missing or older than .gguf.
+        let need_convert = match (std::fs::metadata(&gguf), std::fs::metadata(&ggt)) {
+            (Ok(g), Ok(t)) => match (g.modified(), t.modified()) {
+                (Ok(gm), Ok(tm)) => gm > tm,
+                _ => false,
+            },
+            _ => true,
+        };
+        if need_convert {
+            {
+                let mut st = chat_state().lock().unwrap();
+                st.message = "converting GGUF to tiles…".into();
+            }
+            let mut progress = |done: usize, total: usize| {
+                let mut st = chat_state().lock().unwrap();
+                st.message = format!("converting layer {done}/{total}");
+            };
+            if let Err(e) = crate::converter::convert(&gguf, &ggt, 128, true, 3, &mut progress) {
+                fail(format!("convert failed: {e}"));
+                return;
+            }
+        }
+        {
+            let mut st = chat_state().lock().unwrap();
+            st.message = "loading model…".into();
+        }
+        if gpu == "0" {
+            std::env::set_var("TILEGGUF_GPU", "0");
+        } else {
+            std::env::remove_var("TILEGGUF_GPU");
+        }
+        let threads = if threads == 0 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        } else {
+            threads
+        };
+        let started = std::time::Instant::now();
+        match crate::engine::Model::load(&gguf, Some(&ggt), threads) {
+            Ok(model) => {
+                *chat_model().lock().unwrap() = Some(model);
+                let mut st = chat_state().lock().unwrap();
+                st.loading = false;
+                st.loaded = true;
+                st.model_name = gguf
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone());
+                st.message = format!("loaded in {:.1}s", started.elapsed().as_secs_f64());
+                st.history.clear();
+            }
+            Err(e) => fail(format!("load failed: {e}")),
+        }
+    });
+    "{\"ok\":true}".into()
+}
+
+fn chat_status() -> String {
+    let st = chat_state().lock().unwrap();
+    format!(
+        "{{\"loading\":{},\"loaded\":{},\"model\":\"{}\",\"message\":\"{}\",\"history_len\":{}}}",
+        st.loading,
+        st.loaded,
+        esc(&st.model_name),
+        esc(&st.message),
+        st.history.len()
+    )
+}
+
+fn history_json(history: &[(String, String)]) -> String {
+    let items: Vec<String> = history
+        .iter()
+        .map(|(role, text)| format!("{{\"role\":\"{}\",\"text\":\"{}\"}}", esc(role), esc(text)))
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+fn chat_history() -> String {
+    let st = chat_state().lock().unwrap();
+    format!("{{\"history\":{}}}", history_json(&st.history))
+}
+
+fn chat_clear() -> String {
+    chat_state().lock().unwrap().history.clear();
+    "{\"ok\":true,\"history\":[]}".into()
+}
+
+fn chat_send(body: &str) -> String {
+    let message = param_str(body, "message");
+    let temperature = param(body, "temp", 0.0) as f32;
+    let max_tokens = (param(body, "tokens", 256.0) as usize).clamp(1, 2048);
+    if message.trim().is_empty() {
+        return "{\"error\":\"empty message\"}".into();
+    }
+    let history = {
+        let mut st = chat_state().lock().unwrap();
+        if !st.loaded {
+            return "{\"error\":\"no model loaded\"}".into();
+        }
+        st.history.push(("user".into(), message));
+        st.history.clone()
+    };
+    let guard = chat_model().lock().unwrap();
+    let model = match guard.as_ref() {
+        Some(m) => m,
+        None => return "{\"error\":\"no model loaded\"}".into(),
+    };
+    // Build ChatML prompt from full history.
+    let mut ids = Vec::new();
+    if let Some(im_start) = model.tokenizer.special_id("<|im_start|>") {
+        let im_end = model.tokenizer.special_id("<|im_end|>");
+        for (role, text) in &history {
+            ids.push(im_start);
+            ids.extend(model.tokenizer.encode(&format!("{role}\n{text}")));
+            if let Some(end) = im_end {
+                ids.push(end);
+            }
+            ids.extend(model.tokenizer.encode("\n"));
+        }
+        ids.push(im_start);
+        ids.extend(model.tokenizer.encode("assistant\n"));
+    } else {
+        let text = history
+            .iter()
+            .map(|(r, t)| format!("{r}: {t}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        ids = model.tokenizer.encode(&format!("{text}\nassistant:"));
+    }
+    let started = std::time::Instant::now();
+    let generated = model.generate(&ids, max_tokens, temperature, |_| {});
+    let elapsed = started.elapsed().as_secs_f64();
+    let reply = model
+        .tokenizer
+        .decode(&generated)
+        .replace("<|im_end|>", "")
+        .trim()
+        .to_string();
+    drop(guard);
+    let tok_s = if elapsed > 0.0 {
+        generated.len() as f64 / elapsed
+    } else {
+        0.0
+    };
+    let mut st = chat_state().lock().unwrap();
+    st.history.push(("assistant".into(), reply.clone()));
+    format!(
+        "{{\"reply\":\"{}\",\"tokens\":{},\"tok_s\":{:.2},\"history\":{}}}",
+        esc(&reply),
+        generated.len(),
+        tok_s,
+        history_json(&st.history)
     )
 }
