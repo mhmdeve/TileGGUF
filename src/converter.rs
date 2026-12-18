@@ -30,6 +30,7 @@ pub struct LayerDir {
 
 #[derive(Debug, Clone)]
 pub struct GgtFile {
+    pub version: u32,
     pub hidden: usize,
     pub intermediate: usize,
     pub tile_neurons: usize,
@@ -90,6 +91,7 @@ pub fn convert(
     out_path: &Path,
     tile_neurons: usize,
     sort_importance: bool,
+    version: u32,
     progress: &mut dyn FnMut(usize, usize),
 ) -> io::Result<ConvertReport> {
     let g = gguf::parse(gguf_path)?;
@@ -126,6 +128,11 @@ pub fn convert(
     if hidden % 32 != 0 {
         return Err(invalid(format!(
             "hidden {hidden} not multiple of 32 (Q4_0 tile rows)"
+        )));
+    }
+    if tile_neurons % 32 != 0 {
+        return Err(invalid(format!(
+            "tile neurons {tile_neurons} not multiple of 32 (v2 transposed down blocks)"
         )));
     }
     let tiles_per_layer = intermediate.div_ceil(tile_neurons);
@@ -231,17 +238,51 @@ pub fn convert(
                     &mut err_den,
                 );
             }
-            // down section: gather column
-            for h in 0..hidden {
-                values[h] = down[h * intermediate + neuron];
+        }
+        if version >= 2 {
+            // v2 down section transposed: per tile, hidden rows each
+            // holding tile_neurons values, so runtime down is also an
+            // int8 dot product (out[h] = dot(a_tile, down_row)) instead
+            // of f32 axpy scatter.
+            let down_row_bytes = tile_neurons / 32 * 18;
+            let mut down_values = vec![0f32; tile_neurons];
+            for tile in 0..tiles_per_layer {
+                for h in 0..hidden {
+                    for slot in 0..tile_neurons {
+                        let pos = tile * tile_neurons + slot;
+                        down_values[slot] = if pos < intermediate {
+                            down[h * intermediate + order[pos]]
+                        } else {
+                            0.0
+                        };
+                    }
+                    let start =
+                        tile * tile_bytes + 2 * tile_neurons * row_bytes + h * down_row_bytes;
+                    requant_row(
+                        &down_values,
+                        &mut blob[start..start + down_row_bytes],
+                        &mut err_num,
+                        &mut err_den,
+                    );
+                }
             }
-            let start = tile_base + 2 * tile_neurons * row_bytes + slot * row_bytes;
-            requant_row(
-                &values,
-                &mut blob[start..start + row_bytes],
-                &mut err_num,
-                &mut err_den,
-            );
+        } else {
+            // v1 down section neuron-major (default; measured faster
+            // than v2 short-dot down on VM and Hamza-class CPUs).
+            for (pos, &neuron) in order.iter().enumerate() {
+                let tile = pos / tile_neurons;
+                let slot = pos % tile_neurons;
+                for h in 0..hidden {
+                    values[h] = down[h * intermediate + neuron];
+                }
+                let start = tile * tile_bytes + 2 * tile_neurons * row_bytes + slot * row_bytes;
+                requant_row(
+                    &values,
+                    &mut blob[start..start + row_bytes],
+                    &mut err_num,
+                    &mut err_den,
+                );
+            }
         }
         let _ = padded_intermediate;
         layer_meta.push(format!(
@@ -255,7 +296,8 @@ pub fn convert(
     }
 
     let manifest = format!(
-        "{{\"format\":\"tilegguf\",\"version\":1,\"source_name\":\"{}\",\"architecture\":\"{}\",\"hidden\":{hidden},\"intermediate\":{intermediate},\"tile_neurons\":{tile_neurons},\"sorted_by_importance\":{sort_importance},\"tile_quant\":\"Q4_0\",\"layers\":[{}]}}",
+        "{{\"format\":\"tilegguf\",\"version\":{version},\"down_layout\":\"{}\",\"source_name\":\"{}\",\"architecture\":\"{}\",\"hidden\":{hidden},\"intermediate\":{intermediate},\"tile_neurons\":{tile_neurons},\"sorted_by_importance\":{sort_importance},\"tile_quant\":\"Q4_0\",\"layers\":[{}]}}",
+        if version >= 2 { "transposed" } else { "neuron-major" },
         g.meta("general.name").unwrap_or("").replace('"', "'"),
         g.meta("general.architecture").unwrap_or(""),
         layer_meta.join(",")
@@ -268,7 +310,7 @@ pub fn convert(
     let mut out = File::create(out_path)?;
     out.write_all(b"TGGT")?;
     for v in [
-        1u32,
+        version,
         hidden as u32,
         intermediate as u32,
         tile_neurons as u32,
@@ -331,7 +373,7 @@ pub fn open_ggt(path: &Path) -> io::Result<GgtFile> {
         Ok(u32::from_le_bytes(b))
     };
     let version = read_u32(&mut f)?;
-    if version != 1 {
+    if version != 1 && version != 2 {
         return Err(invalid(format!("unsupported .ggt version {version}")));
     }
     let hidden = read_u32(&mut f)? as usize;
@@ -359,6 +401,7 @@ pub fn open_ggt(path: &Path) -> io::Result<GgtFile> {
         });
     }
     Ok(GgtFile {
+        version,
         hidden,
         intermediate,
         tile_neurons,
@@ -396,7 +439,7 @@ pub fn load_layer(ggt: &GgtFile, layer: u32) -> io::Result<LayerFfn> {
         vec![0f32; padded * ggt.hidden],
     ];
     for t in 0..dir.tiles as usize {
-        for section_idx in 0..3 {
+        for section_idx in 0..2 {
             for slot in 0..ggt.tile_neurons {
                 let start = t * dir.tile_bytes as usize + section_idx * section + slot * row_bytes;
                 let row =
@@ -404,6 +447,31 @@ pub fn load_layer(ggt: &GgtFile, layer: u32) -> io::Result<LayerFfn> {
                 let neuron = t * ggt.tile_neurons + slot;
                 matrices[section_idx][neuron * ggt.hidden..(neuron + 1) * ggt.hidden]
                     .copy_from_slice(&row);
+            }
+        }
+    }
+    if ggt.version == 1 {
+        for t in 0..dir.tiles as usize {
+            for slot in 0..ggt.tile_neurons {
+                let start = t * dir.tile_bytes as usize + 2 * section + slot * row_bytes;
+                let row =
+                    dequantize(2, &raw[start..start + row_bytes], ggt.hidden).unwrap_or_default();
+                let neuron = t * ggt.tile_neurons + slot;
+                matrices[2][neuron * ggt.hidden..(neuron + 1) * ggt.hidden].copy_from_slice(&row);
+            }
+        }
+    } else {
+        // v2 transposed down: hidden rows of tile_neurons values.
+        let down_row_bytes = ggt.tile_neurons / 32 * 18;
+        for t in 0..dir.tiles as usize {
+            for h in 0..ggt.hidden {
+                let start = t * dir.tile_bytes as usize + 2 * section + h * down_row_bytes;
+                let row = dequantize(2, &raw[start..start + down_row_bytes], ggt.tile_neurons)
+                    .unwrap_or_default();
+                for slot in 0..ggt.tile_neurons {
+                    let neuron = t * ggt.tile_neurons + slot;
+                    matrices[2][neuron * ggt.hidden + h] = row[slot];
+                }
             }
         }
     }
@@ -763,7 +831,7 @@ mod tests {
         let gguf_path = dir.join("tiny.gguf");
         let ggt_path = dir.join("tiny.ggt");
         synthetic_gguf(&gguf_path);
-        let report = convert(&gguf_path, &ggt_path, 64, true, &mut |_, _| {}).unwrap();
+        let report = convert(&gguf_path, &ggt_path, 64, true, 1, &mut |_, _| {}).unwrap();
         assert_eq!(report.layers, 1);
         assert_eq!(report.hidden, 64);
         assert_eq!(report.intermediate, 128);
@@ -916,7 +984,11 @@ pub fn run_ffn(
     let started = std::time::Instant::now();
     for _ in 0..tokens {
         for raw in &layer_raw {
-            let out = ffn_q4_parallel(raw, &x, hidden, ggt.tile_neurons, keep_tiles, threads);
+            let out = if ggt.version >= 2 {
+                ffn_v2_parallel(raw, &x, hidden, ggt.tile_neurons, keep_tiles, threads)
+            } else {
+                ffn_q4_parallel(raw, &x, hidden, ggt.tile_neurons, keep_tiles, threads)
+            };
             for h in 0..hidden {
                 x[h] += out[h];
             }
@@ -1225,4 +1297,92 @@ unsafe fn q4_dot_q8_avx2(row: &[u8], x: &Q8Input) -> f32 {
 fn use_f32_kernel() -> bool {
     static F32: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F32.get_or_init(|| std::env::var("TILEGGUF_KERNEL").is_ok_and(|v| v == "f32"))
+}
+
+/// v2 FFN: gate/up int8 dots -> activations, then down as int8 dots
+/// over transposed down rows. All three matrices use the same kernel.
+fn ffn_v2_parallel(
+    raw: &[u8],
+    x: &[f32],
+    hidden: usize,
+    tile_neurons: usize,
+    keep_tiles: usize,
+    threads: usize,
+) -> Vec<f32> {
+    let row_bytes = hidden / 32 * 18;
+    let section = tile_neurons * row_bytes;
+    let tile_bytes = section * 3;
+    let q8x = Q8Input::quantize(x);
+    let q8x = &q8x;
+    let threads = threads.max(1);
+
+    // Phase 1: activations per kept neuron, tiles split across threads.
+    let neurons = keep_tiles * tile_neurons;
+    let mut a = vec![0f32; neurons];
+    {
+        let chunk_tiles = keep_tiles.div_ceil(threads);
+        std::thread::scope(|scope| {
+            let mut rest: &mut [f32] = &mut a;
+            let mut start_tile = 0usize;
+            while start_tile < keep_tiles {
+                let end_tile = (start_tile + chunk_tiles).min(keep_tiles);
+                let (part, tail) = rest.split_at_mut((end_tile - start_tile) * tile_neurons);
+                rest = tail;
+                scope.spawn(move || {
+                    for tile in start_tile..end_tile {
+                        let base = tile * tile_bytes;
+                        for slot in 0..tile_neurons {
+                            let gate_row =
+                                &raw[base + slot * row_bytes..base + (slot + 1) * row_bytes];
+                            let up_row = &raw[base + section + slot * row_bytes
+                                ..base + section + (slot + 1) * row_bytes];
+                            let g = q4_dot_q8(gate_row, q8x);
+                            let u = q4_dot_q8(up_row, q8x);
+                            part[(tile - start_tile) * tile_neurons + slot] =
+                                g / (1.0 + (-g).exp()) * u;
+                        }
+                    }
+                });
+                start_tile = end_tile;
+            }
+        });
+    }
+
+    // Quantize activations per tile for down dots.
+    let q8a: Vec<Q8Input> = (0..keep_tiles)
+        .map(|t| Q8Input::quantize(&a[t * tile_neurons..(t + 1) * tile_neurons]))
+        .collect();
+    let q8a = &q8a;
+    let down_row_bytes = tile_neurons / 32 * 18;
+
+    // Phase 2: tiles split across threads, each accumulating a
+    // partial output from its tiles' down rows sequentially
+    // (cache-friendly), then reduce.
+    let chunk_tiles = keep_tiles.div_ceil(threads);
+    let partials: Vec<Vec<f32>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let start_tile = t * chunk_tiles;
+                let end_tile = ((t + 1) * chunk_tiles).min(keep_tiles);
+                scope.spawn(move || {
+                    let mut part = vec![0f32; hidden];
+                    for tile in start_tile..end_tile {
+                        for h in 0..hidden {
+                            let start = tile * tile_bytes + 2 * section + h * down_row_bytes;
+                            part[h] += q4_dot_q8(&raw[start..start + down_row_bytes], &q8a[tile]);
+                        }
+                    }
+                    part
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut out = vec![0f32; hidden];
+    for part in partials {
+        for h in 0..hidden {
+            out[h] += part[h];
+        }
+    }
+    out
 }

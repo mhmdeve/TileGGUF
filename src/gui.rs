@@ -449,6 +449,7 @@ fn convert_start(query: &str) -> String {
             std::path::Path::new(&output),
             tile.max(1),
             true,
+            1,
             &mut progress,
         );
         let mut st = convert_state().lock().unwrap();

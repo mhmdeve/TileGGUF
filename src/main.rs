@@ -399,6 +399,11 @@ fn cmd_convert(args: &[String]) {
         Path::new(dst),
         tile,
         sort,
+        if args.iter().any(|a| a == "--v2") {
+            2
+        } else {
+            1
+        },
         &mut show_progress,
     ) {
         Ok(r) => {

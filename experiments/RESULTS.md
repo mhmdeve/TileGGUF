@@ -162,3 +162,12 @@ Hamza's machine baseline (8 threads, AVX2): Coder FFN keep-100%
 compute-bound (2.5 GB/s effective), not bandwidth-bound. AVX2+FMA
 kernel added after this measurement: ~2x on the VM (752 -> 382
 ms/token); re-measure on his machine.
+
+Kernel A/B on Hamza's machine: int8 maddubs 136.78 ms/token vs f32
+AVX2 135.17 (both slower than the earlier 121.19 run — machine load
+variance; kernels are tied). Transposed-down v2 layout (all-int8
+dots) measured slower on VM (441 vs 392 ms/token): down rows become
+short 128-wide dots with high per-dot overhead. v1 remains default;
+v2 is opt-in via `convert --v2` for experimentation. Next kernel
+lever is a persistent thread pool (currently spawning threads per
+layer) and down-axpy optimization.
