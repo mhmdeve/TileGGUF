@@ -3,7 +3,7 @@ name = "tilegguf"
 version = "0.1.0"
 edition = "2021"
 description = "TileGGUF prototype: adaptive unified CPU/GPU/RAM/SSD access structure for GGUF models"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 
 [profile.release]
 opt-level = 3
