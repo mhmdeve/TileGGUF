@@ -246,3 +246,26 @@ TILEGGUF_FUSE_QKV=0 restores the old path. Shared-VM alternating
 A/B (0.5B, attention ms/token): unfused 30.5/38.0, fused
 18.3/33.6 — directionally better both pairs, VM noise too large
 to quote a percentage; Kubuntu interleaved A/B decides.
+
+## 10. Dynamic activation sparsity + RAM (2026-12-18, Hamza Kubuntu)
+
+Machine: i5-8350U 4c/8t, RAM bandwidth 17.2 GB/s measured, FFN
+achieves ~3.6 GB/s -> compute/layout-bound, not DRAM-bound.
+Threads 8 best; int8/f32 kernel tied; prefetch no win; fused QKV
+tied on Kubuntu (kept, fewer dispatches).
+
+TILEGGUF_SKIP_A=<t> skips the down axpy when |activation| < t:
+- FFN ms/token interleaved: t=0: 159.1/158.8, t=0.05: 142.1/138.1,
+  t=0.1: ~128.9, t=0.2: ~116.1
+- Perplexity (68-token Rust text, generate --ppl): t=0: 4.395,
+  0.05: 4.404 (+0.2%), 0.1: 4.697, 0.2: 5.948, 0.3: 9.876
+- Generated text identical at 0.05, coherent at 0.1/0.2.
+Conclusion: 0.05 is a near-free ~12% FFN win; higher thresholds
+trade real quality. Default remains 0 until a bigger perplexity
+set confirms 0.05.
+
+RAM: peak RSS generating with Coder 1.5B + tiles was 2.10 GB,
+dominated by transient f32 dequantization of the embedding at
+load. Row-streaming load (dequantize per row into Q8/Q4) cut
+peak to 1.19 GB. Steady state approx: tiles 620 MiB + embedding
+Q8 249 MB + LM head Q4 124 MB + attention Q4 ~83 MB + tokenizer.

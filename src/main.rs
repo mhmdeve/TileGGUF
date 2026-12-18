@@ -656,6 +656,11 @@ fn cmd_generate(args: &[String]) {
         ids = model.tokenizer.encode(&prompt);
     }
     eprintln!("prompt tokens: {}", ids.len());
+    if args.iter().any(|a| a == "--ppl") {
+        let ppl = model.perplexity(&ids);
+        println!("perplexity: {ppl:.4} over {} tokens", ids.len());
+        return;
+    }
     print!("{prompt}");
     use std::io::Write;
     let _ = std::io::stdout().flush();

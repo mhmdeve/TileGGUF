@@ -1500,7 +1500,9 @@ fn ffn_q4_chunk(
                 (q4_dot_q8(gate_row, &q8x), q4_dot_q8(up_row, &q8x))
             };
             let a = g / (1.0 + (-g).exp()) * u;
-            if a == 0.0 {
+            // Experiment: TILEGGUF_SKIP_A=<threshold> skips the down
+            // axpy for tiny activations (dynamic sparsity).
+            if a == 0.0 || a.abs() < skip_a_threshold() {
                 continue;
             }
             let down_row = &raw[down_off..down_off + row_bytes];
@@ -1509,6 +1511,16 @@ fn ffn_q4_chunk(
         tile += stride;
     }
     out
+}
+
+fn skip_a_threshold() -> f32 {
+    static THRESHOLD: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        std::env::var("TILEGGUF_SKIP_A")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0)
+    })
 }
 
 fn prefetch_enabled() -> bool {

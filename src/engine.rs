@@ -232,14 +232,22 @@ struct Mat {
 }
 
 impl Mat {
+    #[cfg(test)]
     fn from_f32(rows: usize, cols: usize, values: &[f32]) -> Mat {
+        Mat::from_rows(rows, cols, |r| values[r * cols..(r + 1) * cols].to_vec())
+    }
+
+    /// Row-streaming constructor: avoids materializing the whole
+    /// dequantized f32 matrix (embedding alone was ~933 MB transient).
+    fn from_rows(rows: usize, cols: usize, mut row_fn: impl FnMut(usize) -> Vec<f32>) -> Mat {
         assert_eq!(cols % 32, 0);
         let blocks = cols / 32;
         let mut data = vec![0u8; rows * blocks * 34];
         let mut block_sums = vec![0i32; rows * blocks];
         for r in 0..rows {
+            let row_values = row_fn(r);
             for b in 0..blocks {
-                let chunk = &values[r * cols + b * 32..r * cols + (b + 1) * 32];
+                let chunk = &row_values[b * 32..(b + 1) * 32];
                 let amax = chunk.iter().fold(0f32, |m, v| m.max(v.abs()));
                 let d = amax / 127.0;
                 let off = (r * blocks + b) * 34;
@@ -331,13 +339,19 @@ struct MatQ4 {
 }
 
 impl MatQ4 {
+    #[cfg(test)]
     fn from_f32(rows: usize, cols: usize, values: &[f32]) -> MatQ4 {
+        MatQ4::from_rows(rows, cols, |r| values[r * cols..(r + 1) * cols].to_vec())
+    }
+
+    fn from_rows(rows: usize, cols: usize, mut row_fn: impl FnMut(usize) -> Vec<f32>) -> MatQ4 {
         let row_bytes = cols / 32 * 18;
         let mut data = vec![0u8; rows * row_bytes];
         for r in 0..rows {
+            let row_values = row_fn(r);
             for b in 0..cols / 32 {
                 quantize_q4_0(
-                    &values[r * cols + b * 32..r * cols + (b + 1) * 32],
+                    &row_values[b * 32..(b + 1) * 32],
                     &mut data[r * row_bytes + b * 18..r * row_bytes + (b + 1) * 18],
                 );
             }
@@ -663,7 +677,8 @@ impl Model {
                 .ok_or_else(|| invalid(format!("unsupported type for {name}")))
         };
         // GGUF dims are [cols, rows]; matrix row r is contiguous.
-        let load_values = |name: &str| -> io::Result<(usize, usize, Vec<f32>)> {
+        // Stream rows through dequantization to keep peak RAM low.
+        let load_rows = |name: &str| -> io::Result<(usize, usize, Vec<u8>, u32, usize)> {
             let t = find(name)?;
             if t.dims.len() != 2 {
                 return Err(invalid(format!("{name} not 2D")));
@@ -671,45 +686,50 @@ impl Model {
             let cols = t.dims[0] as usize;
             let rows = t.dims[1] as usize;
             let raw = read_tensor_raw(gguf_path, &g, t)?;
-            let values = dequantize(t.ggml_type, &raw, rows * cols)
-                .ok_or_else(|| invalid(format!("unsupported type for {name}")))?;
-            Ok((rows, cols, values))
+            let row_bytes = raw.len() / rows.max(1);
+            Ok((rows, cols, raw, t.ggml_type, row_bytes))
+        };
+        let dequant_row = |raw: &[u8], ty: u32, cols: usize, row_bytes: usize, r: usize| {
+            dequantize(ty, &raw[r * row_bytes..(r + 1) * row_bytes], cols).unwrap_or_default()
         };
         // TILEGGUF_ATTN=q8 restores Q8 attention for A/B testing.
         let attn_q8 = std::env::var("TILEGGUF_ATTN").is_ok_and(|v| v == "q8");
         let load_mat_q4 = |name: &str| -> io::Result<AttnMat> {
-            let (rows, cols, values) = load_values(name)?;
+            let (rows, cols, raw, ty, row_bytes) = load_rows(name)?;
             Ok(if attn_q8 {
-                AttnMat::Q8(Mat::from_f32(rows, cols, &values))
+                AttnMat::Q8(Mat::from_rows(rows, cols, |r| {
+                    dequant_row(&raw, ty, cols, row_bytes, r)
+                }))
             } else {
-                AttnMat::Q4(MatQ4::from_f32(rows, cols, &values))
+                AttnMat::Q4(MatQ4::from_rows(rows, cols, |r| {
+                    dequant_row(&raw, ty, cols, row_bytes, r)
+                }))
             })
         };
         let load_mat = |name: &str| -> io::Result<Mat> {
-            let t = find(name)?;
-            if t.dims.len() != 2 {
-                return Err(invalid(format!("{name} not 2D")));
-            }
-            let cols = t.dims[0] as usize;
-            let rows = t.dims[1] as usize;
-            let raw = read_tensor_raw(gguf_path, &g, t)?;
-            let values = dequantize(t.ggml_type, &raw, rows * cols)
-                .ok_or_else(|| invalid(format!("unsupported type for {name}")))?;
-            Ok(Mat::from_f32(rows, cols, &values))
+            let (rows, cols, raw, ty, row_bytes) = load_rows(name)?;
+            Ok(Mat::from_rows(rows, cols, |r| {
+                dequant_row(&raw, ty, cols, row_bytes, r)
+            }))
         };
 
         // Embedding stays Q8 for row lookup; LM head is Q4 (half
         // the bytes on the biggest per-token matvec). Some Qwen2
         // models (0.5B) have a separate output.weight; others
         // (1.5B) tie the head to the embedding.
-        let (emb_rows, emb_cols, emb_values) = load_values("token_embd.weight")?;
-        let embedding = Mat::from_f32(emb_rows, emb_cols, &emb_values);
+        let (emb_rows, emb_cols, emb_raw, emb_ty, emb_row_bytes) = load_rows("token_embd.weight")?;
+        let embedding = Mat::from_rows(emb_rows, emb_cols, |r| {
+            dequant_row(&emb_raw, emb_ty, emb_cols, emb_row_bytes, r)
+        });
         let lm_head = if g.tensors.iter().any(|t| t.name == "output.weight") {
-            let (r, c, v) = load_values("output.weight")?;
-            MatQ4::from_f32(r, c, &v)
+            let (r, c, raw, ty, row_bytes) = load_rows("output.weight")?;
+            MatQ4::from_rows(r, c, |row| dequant_row(&raw, ty, c, row_bytes, row))
         } else {
-            MatQ4::from_f32(emb_rows, emb_cols, &emb_values)
+            MatQ4::from_rows(emb_rows, emb_cols, |r| {
+                dequant_row(&emb_raw, emb_ty, emb_cols, emb_row_bytes, r)
+            })
         };
+        drop(emb_raw);
         let output_norm = load_vec("output_norm.weight")?;
 
         let ggt = match ggt_path {
@@ -901,6 +921,24 @@ impl Model {
         let logits = self.lm_head.matvec(&h, self.threads);
         profile_add(&PROFILE_HEAD_NS, head_started);
         logits
+    }
+
+    /// Perplexity of `ids` under the model (teacher forcing).
+    pub fn perplexity(&self, ids: &[u32]) -> f64 {
+        let mut kv = KvCache::new(self.layers.len(), self.kv_heads * self.head_dim);
+        let mut nll = 0f64;
+        let mut count = 0usize;
+        for (pos, &token) in ids.iter().enumerate() {
+            let logits = self.forward(token, pos, &mut kv);
+            if pos + 1 < ids.len() {
+                let target = ids[pos + 1] as usize;
+                let max = logits.iter().fold(f32::MIN, |m, v| m.max(*v));
+                let sum: f64 = logits.iter().map(|v| (*v - max).exp() as f64).sum();
+                nll += -((logits[target] - max) as f64 - sum.ln());
+                count += 1;
+            }
+        }
+        (nll / count.max(1) as f64).exp()
     }
 
     pub fn generate(
