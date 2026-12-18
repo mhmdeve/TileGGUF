@@ -399,7 +399,9 @@ fn cmd_convert(args: &[String]) {
         Path::new(dst),
         tile,
         sort,
-        if args.iter().any(|a| a == "--v2") {
+        if args.iter().any(|a| a == "--v3") {
+            3
+        } else if args.iter().any(|a| a == "--v2") {
             2
         } else {
             1
@@ -543,6 +545,7 @@ fn cmd_run(args: &[String]) {
     }
     let keep = flag(args, "--keep", 1.0);
     let repeat = (flag(args, "--repeat", 1.0) as usize).max(1);
+    let batch = (flag(args, "--batch", 1.0) as usize).max(1);
     let mut models = Vec::new();
     for path in &paths {
         match converter::open_ggt(Path::new(path)) {
@@ -557,7 +560,11 @@ fn cmd_run(args: &[String]) {
         models.iter().map(|_| Vec::new()).collect();
     for _ in 0..repeat {
         for (i, (_, ggt)) in models.iter().enumerate() {
-            match converter::run_ffn(ggt, tokens, threads, keep) {
+            match if batch > 1 {
+                converter::run_ffn_batch(ggt, tokens, threads, keep, batch)
+            } else {
+                converter::run_ffn(ggt, tokens, threads, keep)
+            } {
                 Ok(r) => all_reports[i].push(r),
                 Err(e) => {
                     eprintln!("run failed: {e}");
@@ -570,13 +577,14 @@ fn cmd_run(args: &[String]) {
         reports.sort_by(|a, b| a.ms_per_token.partial_cmp(&b.ms_per_token).unwrap());
         let r = &reports[reports.len() / 2];
         println!(
-            "{} (format v{}): {} layers, {} tokens, {} threads, keep {:.0}%",
+            "{} (format v{}): {} layers, {} tokens, {} threads, keep {:.0}%, batch {}",
             path,
             ggt.version,
             r.layers,
             r.tokens,
             r.threads,
-            r.keep_fraction * 100.0
+            r.keep_fraction * 100.0,
+            batch
         );
         println!("ms/token (FFN only) : {:.2}", r.ms_per_token);
         println!("FFN tok/s           : {:.1}", 1000.0 / r.ms_per_token);

@@ -171,3 +171,31 @@ short 128-wide dots with high per-dot overhead. v1 remains default;
 v2 is opt-in via `convert --v2` for experimentation. Next kernel
 lever is a persistent thread pool (currently spawning threads per
 layer) and down-axpy optimization.
+
+## 8. Read-Once Tile Streaming (new technique, 2026-12-18)
+
+Hamza asked for a new technique to make reading faster. Diagnosis:
+at 620 MiB/token and ~4-5 GB/s effective, we are not DRAM-bound;
+we are locality- and compute-bound. Three combined changes:
+
+1. **Interleaved neuron triplets (format v3)**: gate/up/down rows of
+   one neuron stored contiguously, so each thread reads one
+   sequential stream instead of three regions 110-220 KiB apart.
+   VM interleaved A/B: v1 400.8 -> v3 341.8 ms/token (~15%).
+   Oracle curve unchanged (same weights, new order).
+2. **Persistent worker pool**: threads spawn once, barrier per
+   layer, instead of spawning per layer (~11 ms/token at 28x8).
+3. **Multi-token tile reuse (`run --batch N`)**: read each tile once,
+   compute N token inputs against it (speculative verification /
+   prompt batches). VM per-token: batch1 398, batch2 369, batch4
+   330, batch8 302 ms/token. Bytes/token divide by batch.
+
+Rejected after measurement: software prefetch + striped tile
+assignment (385.6 vs 368.6 ms/token both-off on VM; opt-in via
+TILEGGUF_PREFETCH=1 / TILEGGUF_STRIPE=1), entropy coding of nibbles
+(only 3.75 bits/nibble = 6.2% saving, decode cost not worth it),
+transposed-down v2 (short-dot overhead; Hamza interleaved A/B:
+v1 154.2 vs v2 173.6 ms/token on Kubuntu).
+
+Next: make v3 default if Hamza's Kubuntu confirms, then full
+forward pass so batch reuse applies to real speculative decoding.

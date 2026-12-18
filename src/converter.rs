@@ -230,7 +230,13 @@ pub fn convert(
             // gate + up sections
             for (section, matrix) in [(0usize, &gate), (1usize, &up)] {
                 let row = &matrix[neuron * hidden..(neuron + 1) * hidden];
-                let start = tile_base + section * tile_neurons * row_bytes + slot * row_bytes;
+                // v3 interleaved triplets: gate/up/down rows of one
+                // neuron contiguous, one sequential stream per thread.
+                let start = if version == 3 {
+                    tile_base + slot * 3 * row_bytes + section * row_bytes
+                } else {
+                    tile_base + section * tile_neurons * row_bytes + slot * row_bytes
+                };
                 requant_row(
                     row,
                     &mut blob[start..start + row_bytes],
@@ -297,7 +303,7 @@ pub fn convert(
 
     let manifest = format!(
         "{{\"format\":\"tilegguf\",\"version\":{version},\"down_layout\":\"{}\",\"source_name\":\"{}\",\"architecture\":\"{}\",\"hidden\":{hidden},\"intermediate\":{intermediate},\"tile_neurons\":{tile_neurons},\"sorted_by_importance\":{sort_importance},\"tile_quant\":\"Q4_0\",\"layers\":[{}]}}",
-        if version >= 2 { "transposed" } else { "neuron-major" },
+        if version == 2 { "transposed" } else if version == 3 { "interleaved-triplets" } else { "neuron-major" },
         g.meta("general.name").unwrap_or("").replace('"', "'"),
         g.meta("general.architecture").unwrap_or(""),
         layer_meta.join(",")
@@ -373,7 +379,7 @@ pub fn open_ggt(path: &Path) -> io::Result<GgtFile> {
         Ok(u32::from_le_bytes(b))
     };
     let version = read_u32(&mut f)?;
-    if version != 1 && version != 2 {
+    if !(1..=3).contains(&version) {
         return Err(invalid(format!("unsupported .ggt version {version}")));
     }
     let hidden = read_u32(&mut f)? as usize;
@@ -441,7 +447,11 @@ pub fn load_layer(ggt: &GgtFile, layer: u32) -> io::Result<LayerFfn> {
     for t in 0..dir.tiles as usize {
         for section_idx in 0..2 {
             for slot in 0..ggt.tile_neurons {
-                let start = t * dir.tile_bytes as usize + section_idx * section + slot * row_bytes;
+                let start = if ggt.version == 3 {
+                    t * dir.tile_bytes as usize + slot * 3 * row_bytes + section_idx * row_bytes
+                } else {
+                    t * dir.tile_bytes as usize + section_idx * section + slot * row_bytes
+                };
                 let row =
                     dequantize(2, &raw[start..start + row_bytes], ggt.hidden).unwrap_or_default();
                 let neuron = t * ggt.tile_neurons + slot;
@@ -450,10 +460,14 @@ pub fn load_layer(ggt: &GgtFile, layer: u32) -> io::Result<LayerFfn> {
             }
         }
     }
-    if ggt.version == 1 {
+    if ggt.version == 1 || ggt.version == 3 {
         for t in 0..dir.tiles as usize {
             for slot in 0..ggt.tile_neurons {
-                let start = t * dir.tile_bytes as usize + 2 * section + slot * row_bytes;
+                let start = if ggt.version == 3 {
+                    t * dir.tile_bytes as usize + slot * 3 * row_bytes + 2 * row_bytes
+                } else {
+                    t * dir.tile_bytes as usize + 2 * section + slot * row_bytes
+                };
                 let row =
                     dequantize(2, &raw[start..start + row_bytes], ggt.hidden).unwrap_or_default();
                 let neuron = t * ggt.tile_neurons + slot;
@@ -982,6 +996,29 @@ pub fn run_ffn(
 
     let mut x = gaussian_inputs(hidden, 1).remove(0);
     let started = std::time::Instant::now();
+    if ggt.version != 2 && threads > 1 {
+        // Persistent worker pool: spawning threads per layer costs
+        // ~11 ms/token at 28 layers x 8 threads.
+        x = ffn_v1_pooled(
+            &layer_raw,
+            x,
+            hidden,
+            ggt.tile_neurons,
+            keep_tiles,
+            threads,
+            tokens,
+            ggt.version,
+        );
+        let elapsed = started.elapsed().as_secs_f64();
+        return Ok(RunReport {
+            tokens,
+            layers: layer_raw.len(),
+            threads,
+            keep_fraction,
+            ms_per_token: elapsed * 1000.0 / tokens as f64,
+            bytes_per_token,
+        });
+    }
     for _ in 0..tokens {
         for raw in &layer_raw {
             let out = if ggt.version >= 2 {
@@ -1385,4 +1422,313 @@ fn ffn_v2_parallel(
         }
     }
     out
+}
+
+/// Compute one tile range of a v1 FFN layer into a partial output.
+fn ffn_q4_chunk(
+    raw: &[u8],
+    x: &[f32],
+    hidden: usize,
+    tile_neurons: usize,
+    start_tile: usize,
+    end_tile: usize,
+    stride: usize,
+    version: u32,
+) -> Vec<f32> {
+    let row_bytes = hidden / 32 * 18;
+    let section = tile_neurons * row_bytes;
+    let tile_bytes = section * 3;
+    let q8x = Q8Input::quantize(x);
+    let mut out = vec![0f32; hidden];
+    let mut tile = start_tile;
+    while tile < end_tile {
+        let base = tile * tile_bytes;
+        // Prefetch-striped reading: pull the next tile's first rows
+        // into cache while computing this one, hiding DRAM latency.
+        if prefetch_enabled() && tile + stride < end_tile {
+            prefetch_tile(raw, (tile + stride) * tile_bytes, tile_bytes);
+        }
+        for slot in 0..tile_neurons {
+            let (gate_off, up_off, down_off) = if version == 3 {
+                (
+                    base + slot * 3 * row_bytes,
+                    base + slot * 3 * row_bytes + row_bytes,
+                    base + slot * 3 * row_bytes + 2 * row_bytes,
+                )
+            } else {
+                (
+                    base + slot * row_bytes,
+                    base + section + slot * row_bytes,
+                    base + 2 * section + slot * row_bytes,
+                )
+            };
+            let gate_row = &raw[gate_off..gate_off + row_bytes];
+            let up_row = &raw[up_off..up_off + row_bytes];
+            let (g, u) = if use_f32_kernel() {
+                (q4_dot(gate_row, x), q4_dot(up_row, x))
+            } else {
+                (q4_dot_q8(gate_row, &q8x), q4_dot_q8(up_row, &q8x))
+            };
+            let a = g / (1.0 + (-g).exp()) * u;
+            if a == 0.0 {
+                continue;
+            }
+            let down_row = &raw[down_off..down_off + row_bytes];
+            q4_axpy(down_row, a, &mut out);
+        }
+        tile += stride;
+    }
+    out
+}
+
+fn prefetch_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TILEGGUF_PREFETCH").is_ok_and(|v| v == "1"))
+}
+
+fn stripe_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TILEGGUF_STRIPE").is_ok_and(|v| v == "1"))
+}
+
+#[inline]
+fn prefetch_tile(raw: &[u8], offset: usize, tile_bytes: usize) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        // Prefetch the whole next tile, one cache line at a time.
+        let mut i = 0;
+        while i < tile_bytes {
+            _mm_prefetch(raw.as_ptr().add(offset + i) as *const i8, _MM_HINT_T0);
+            i += 64;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (raw, offset, tile_bytes);
+    }
+}
+
+/// v1 FFN over all layers/tokens with a persistent worker pool:
+/// threads spawn once, synchronize with a barrier per layer.
+fn ffn_v1_pooled(
+    layer_raw: &[Vec<u8>],
+    x_init: Vec<f32>,
+    hidden: usize,
+    tile_neurons: usize,
+    keep_tiles: usize,
+    threads: usize,
+    tokens: usize,
+    version: u32,
+) -> Vec<f32> {
+    use std::sync::{Barrier, Mutex};
+    let threads = threads.max(1).min(keep_tiles.max(1));
+    let chunk = keep_tiles.div_ceil(threads);
+    let x = Mutex::new(x_init);
+    let partials: Vec<Mutex<Vec<f32>>> = (0..threads)
+        .map(|_| Mutex::new(vec![0f32; hidden]))
+        .collect();
+    let barrier = Barrier::new(threads);
+
+    std::thread::scope(|scope| {
+        for t in 0..threads {
+            let x = &x;
+            let partials = &partials;
+            let barrier = &barrier;
+            scope.spawn(move || {
+                // Striped: worker t takes tiles t, t+threads, ... so
+                // threads stream from different memory regions instead
+                // of contending on adjacent pages.
+                let (start_tile, end_tile, stride) = if stripe_enabled() {
+                    (t, keep_tiles, threads)
+                } else {
+                    (t * chunk, ((t + 1) * chunk).min(keep_tiles), 1)
+                };
+                for _ in 0..tokens {
+                    for raw in layer_raw {
+                        let x_snapshot = x.lock().unwrap().clone();
+                        let part = if start_tile < end_tile {
+                            ffn_q4_chunk(
+                                raw,
+                                &x_snapshot,
+                                hidden,
+                                tile_neurons,
+                                start_tile,
+                                end_tile,
+                                stride,
+                                version,
+                            )
+                        } else {
+                            vec![0f32; hidden]
+                        };
+                        *partials[t].lock().unwrap() = part;
+                        barrier.wait();
+                        if t == 0 {
+                            let mut xv = x.lock().unwrap();
+                            for p in partials.iter() {
+                                let p = p.lock().unwrap();
+                                for h in 0..hidden {
+                                    xv[h] += p[h];
+                                }
+                            }
+                            let rms = (xv.iter().map(|v| v * v).sum::<f32>() / hidden as f32
+                                + 1e-6)
+                                .sqrt();
+                            for v in xv.iter_mut() {
+                                *v /= rms;
+                            }
+                        }
+                        barrier.wait();
+                    }
+                }
+            });
+        }
+    });
+    x.into_inner().unwrap()
+}
+
+/// Multi-token tile reuse: process `batch` token inputs together so
+/// each weight tile is read from DRAM once and reused for every token
+/// in the batch (speculative-decoding verification / prompt batches).
+/// Returns ms per token equivalent via RunReport in run_ffn_batch.
+fn ffn_q4_chunk_batch(
+    raw: &[u8],
+    xs: &[Vec<f32>],
+    hidden: usize,
+    tile_neurons: usize,
+    start_tile: usize,
+    end_tile: usize,
+    version: u32,
+) -> Vec<Vec<f32>> {
+    let row_bytes = hidden / 32 * 18;
+    let section = tile_neurons * row_bytes;
+    let tile_bytes = section * 3;
+    let q8xs: Vec<Q8Input> = xs.iter().map(|x| Q8Input::quantize(x)).collect();
+    let mut outs = vec![vec![0f32; hidden]; xs.len()];
+    for tile in start_tile..end_tile {
+        let base = tile * tile_bytes;
+        for slot in 0..tile_neurons {
+            let (gate_off, up_off, down_off) = if version == 3 {
+                (
+                    base + slot * 3 * row_bytes,
+                    base + slot * 3 * row_bytes + row_bytes,
+                    base + slot * 3 * row_bytes + 2 * row_bytes,
+                )
+            } else {
+                (
+                    base + slot * row_bytes,
+                    base + section + slot * row_bytes,
+                    base + 2 * section + slot * row_bytes,
+                )
+            };
+            let gate_row = &raw[gate_off..gate_off + row_bytes];
+            let up_row = &raw[up_off..up_off + row_bytes];
+            let down_row = &raw[down_off..down_off + row_bytes];
+            for b in 0..xs.len() {
+                let g = q4_dot_q8(gate_row, &q8xs[b]);
+                let u = q4_dot_q8(up_row, &q8xs[b]);
+                let a = g / (1.0 + (-g).exp()) * u;
+                if a != 0.0 {
+                    q4_axpy(down_row, a, &mut outs[b]);
+                }
+            }
+        }
+    }
+    outs
+}
+
+pub fn run_ffn_batch(
+    ggt: &GgtFile,
+    tokens: usize,
+    threads: usize,
+    keep_fraction: f64,
+    batch: usize,
+) -> io::Result<RunReport> {
+    use std::sync::{Barrier, Mutex};
+    let hidden = ggt.hidden;
+    let mut f = File::open(&ggt.path)?;
+    let mut layer_raw: Vec<Vec<u8>> = Vec::new();
+    for dir in &ggt.layers {
+        f.seek(SeekFrom::Start(dir.offset))?;
+        let mut raw = vec![0u8; dir.tiles as usize * dir.tile_bytes as usize];
+        f.read_exact(&mut raw)?;
+        layer_raw.push(raw);
+    }
+    let tiles_per_layer = ggt.layers[0].tiles as usize;
+    let keep_tiles =
+        ((tiles_per_layer as f64 * keep_fraction).round() as usize).clamp(1, tiles_per_layer);
+    let bytes_per_token =
+        ggt.layers[0].tile_bytes as u64 * keep_tiles as u64 * layer_raw.len() as u64;
+    let batch = batch.max(1);
+    let threads = threads.max(1).min(keep_tiles.max(1));
+    let chunk = keep_tiles.div_ceil(threads);
+    let xs = Mutex::new(gaussian_inputs(hidden, batch));
+    let partials: Vec<Mutex<Vec<Vec<f32>>>> = (0..threads)
+        .map(|_| Mutex::new(vec![vec![0f32; hidden]; batch]))
+        .collect();
+    let barrier = Barrier::new(threads);
+    let steps = tokens.div_ceil(batch);
+    let started = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        for t in 0..threads {
+            let xs = &xs;
+            let partials = &partials;
+            let barrier = &barrier;
+            let layer_raw = &layer_raw;
+            scope.spawn(move || {
+                let start_tile = t * chunk;
+                let end_tile = ((t + 1) * chunk).min(keep_tiles);
+                for _ in 0..steps {
+                    for raw in layer_raw {
+                        let xs_snapshot = xs.lock().unwrap().clone();
+                        let part = if start_tile < end_tile {
+                            ffn_q4_chunk_batch(
+                                raw,
+                                &xs_snapshot,
+                                hidden,
+                                ggt.tile_neurons,
+                                start_tile,
+                                end_tile,
+                                ggt.version,
+                            )
+                        } else {
+                            vec![vec![0f32; hidden]; batch]
+                        };
+                        *partials[t].lock().unwrap() = part;
+                        barrier.wait();
+                        if t == 0 {
+                            let mut xv = xs.lock().unwrap();
+                            for p in partials.iter() {
+                                let p = p.lock().unwrap();
+                                for b in 0..batch {
+                                    for h in 0..hidden {
+                                        xv[b][h] += p[b][h];
+                                    }
+                                }
+                            }
+                            for b in 0..batch {
+                                let rms = (xv[b].iter().map(|v| v * v).sum::<f32>()
+                                    / hidden as f32
+                                    + 1e-6)
+                                    .sqrt();
+                                for v in xv[b].iter_mut() {
+                                    *v /= rms;
+                                }
+                            }
+                        }
+                        barrier.wait();
+                    }
+                }
+            });
+        }
+    });
+    let elapsed = started.elapsed().as_secs_f64();
+    Ok(RunReport {
+        tokens: steps * batch,
+        layers: layer_raw.len(),
+        threads,
+        keep_fraction,
+        ms_per_token: elapsed * 1000.0 / (steps * batch) as f64,
+        bytes_per_token: bytes_per_token / batch as u64,
+    })
 }
