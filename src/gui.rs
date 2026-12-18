@@ -123,6 +123,8 @@ fn route(path: &str, body: &str) -> (&'static str, String) {
             ("application/json", "{\"ok\":true}".into())
         }
         "/api/chat/rename" => ("application/json", chat_rename(body)),
+        "/api/chat/download" => ("application/json", chat_download(body)),
+        "/api/chat/regen" => ("application/json", chat_regen()),
         _ => ("application/json", "{\"error\":\"not found\"}".to_string()),
     }
 }
@@ -348,6 +350,9 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
 <label>Compute</label>
 <select id="gpu_sel"><option value="0">CPU only</option><option value="1">CPU + GPU</option></select>
 <button class="primary" id="load_btn">Load model</button>
+<label>Or download GGUF from URL (Hugging Face direct link)</label>
+<input type="text" id="dl_url" placeholder="https://huggingface.co/.../model.gguf">
+<button class="newchat" id="dl_btn" style="width:100%;text-align:center">Download model</button>
 <p class="note"><span class="dot" id="status_dot"></span><span id="status">no model loaded</span></p>
 <label>Temperature</label>
 <input type="number" id="temp" value="0" min="0" max="2" step="0.1">
@@ -358,7 +363,7 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
 </div>
 </div>
 <main>
-<div class="topbar"><b id="top_model">TileGGUF Chat</b><span class="note" id="top_status"></span></div>
+<div class="topbar"><b id="top_model">TileGGUF Chat</b><span><button class="copybtn" id="regen_btn">↻ Regenerate</button> <span class="note" id="top_status"></span></span></div>
 <div id="msgs"><div class="thread" id="thread">
 <div class="empty" id="empty"><h2>What can I help with?</h2><p>Pick a model on the left, load it, and start chatting.</p></div>
 </div></div>
@@ -456,7 +461,7 @@ async function refreshStatus(){
     $('status').textContent=s.message;
     $('status_dot').className='dot'+(s.loaded?' on':'');
     $('top_model').textContent=s.loaded?s.model:'TileGGUF Chat';
-    $('top_status').textContent=s.loading?'loading…':(s.loaded?'ready':'');
+    $('top_status').textContent=(s.loading?'loading…':(s.loaded?'ready':''))+(window._ram?' · RAM free '+window._ram:'');
     $('load_btn').disabled=s.loading;
     $('load_btn').textContent=s.loading?'Loading…':'Load model';
   }catch(e){}
@@ -475,6 +480,14 @@ async function loadModels(){
 $('open_settings').addEventListener('click',()=>{$('settings_page').hidden=false;loadModels();});
 $('close_settings').addEventListener('click',()=>{$('settings_page').hidden=true;});
 $('settings_page').addEventListener('click',e=>{if(e.target.id==='settings_page')e.target.hidden=true;});
+$('dl_btn').addEventListener('click',async()=>{
+  const url=$('dl_url').value.trim();if(!url)return;
+  $('status').textContent='downloading…';
+  const body=new URLSearchParams({url});
+  const r=await (await fetch('/api/chat/download',{method:'POST',body})).json();
+  $('status').textContent=r.error||('downloaded: '+r.path);
+  if(r.path){$('model_path').value=r.path;loadModels();}
+});
 $('model_pick').addEventListener('change',e=>{if(e.target.value)$('model_path').value=e.target.value;});
 $('load_btn').addEventListener('click',async()=>{
   const path=$('model_path').value.trim();if(!path)return;
@@ -569,6 +582,10 @@ async function send(){
   $('msgs').scrollTop=$('msgs').scrollHeight;
 }
 $('send_btn').addEventListener('click',send);
+$('regen_btn').addEventListener('click',async()=>{
+  const r=await (await fetch('/api/chat/regen',{method:'POST'})).json();
+  if(r.message){$('input').value=r.message;send();}
+});
 $('stop_btn').addEventListener('click',()=>fetch('/api/chat/stop',{method:'POST'}));
 $('chat_search').addEventListener('input',loadChatList);
 $('input').addEventListener('keydown',e=>{
@@ -578,7 +595,7 @@ $('input').addEventListener('input',e=>{
   e.target.style.height='auto';
   e.target.style.height=Math.min(180,e.target.scrollHeight)+'px';
 });
-(async()=>{await loadModels();loadChatList();refreshStatus();setInterval(refreshStatus,1000);
+(async()=>{await loadModels();loadChatList();refreshStatus();setInterval(refreshStatus,1000);setInterval(async()=>{try{const h=await (await fetch('/api/probe')).json();window._ram=h.ram_available_h;}catch(e){}},5000);
   try{const h=await (await fetch('/api/chat/history')).json();if(h.history.length)renderHistory(h.history);}catch(e){}
 })();
 </script></body></html>"#;
@@ -1422,4 +1439,56 @@ fn chat_rename(body: &str) -> String {
     }
     save_config(&[(&format!("title:{id}"), title.trim())]);
     "{\"ok\":true}".into()
+}
+
+fn chat_download(body: &str) -> String {
+    let url = param_str(body, "url");
+    if !url.starts_with("https://") || !url.contains(".gguf") {
+        return "{\"error\":\"give a direct https .gguf URL\"}".into();
+    }
+    let name = url
+        .rsplit('/')
+        .next()
+        .unwrap_or("model.gguf")
+        .split('?')
+        .next()
+        .unwrap_or("model.gguf")
+        .to_string();
+    let dir = data_dir().join("downloads");
+    let _ = std::fs::create_dir_all(&dir);
+    let dest = dir.join(&name);
+    // curl handles HTTPS; zero-dep binary shells out for downloads.
+    let status = std::process::Command::new("curl")
+        .args(["-fL", "-o"])
+        .arg(&dest)
+        .arg(&url)
+        .status();
+    match status {
+        Ok(s) if s.success() && dest.exists() => {
+            save_config(&[("model", &dest.to_string_lossy())]);
+            format!(
+                "{{\"ok\":true,\"path\":\"{}\"}}",
+                esc(&dest.to_string_lossy())
+            )
+        }
+        _ => "{\"error\":\"download failed (curl)\"}".into(),
+    }
+}
+
+/// Pop last assistant+user pair, return user text for resend.
+fn chat_regen() -> String {
+    let mut st = chat_state().lock().unwrap();
+    if st.history.last().is_some_and(|(r, _)| r == "assistant") {
+        st.history.pop();
+    }
+    match st.history.pop() {
+        Some((role, text)) if role == "user" => {
+            format!("{{\"message\":\"{}\"}}", esc(&text))
+        }
+        Some(pair) => {
+            st.history.push(pair);
+            "{\"error\":\"nothing to regenerate\"}".into()
+        }
+        None => "{\"error\":\"nothing to regenerate\"}".into(),
+    }
 }
