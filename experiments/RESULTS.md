@@ -156,3 +156,9 @@ bytes, tiles split across threads: Coder 1.5B FFN-only 620 MiB/token.
 On the shared VM (1.5 CPU quota) this is compute-bound (~750 ms/token
 with target-cpu=native); Hamza's 8-thread machine should be several
 times faster — his synthetic bench already ran 727 vs VM 267 tok/s.
+
+Hamza's machine baseline (8 threads, AVX2): Coder FFN keep-100%
+245.38 ms/token, keep-70% 178.04 ms/token with the scalar kernel —
+compute-bound (2.5 GB/s effective), not bandwidth-bound. AVX2+FMA
+kernel added after this measurement: ~2x on the VM (752 -> 382
+ms/token); re-measure on his machine.

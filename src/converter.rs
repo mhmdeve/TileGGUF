@@ -708,6 +708,32 @@ mod tests {
     }
 
     #[test]
+    fn q4_kernel_matches_scalar() {
+        // Random-ish Q4_0 row (hidden 128) + input; SIMD path must
+        // agree with scalar dot and axpy.
+        let hidden = 128;
+        let mut row = vec![0u8; hidden / 32 * 18];
+        let mut state = 0x12345678u32;
+        for b in row.iter_mut() {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (state >> 24) as u8;
+        }
+        for block in row.chunks_exact_mut(18) {
+            block[0..2].copy_from_slice(&crate::dequant::f32_to_f16(0.05).to_le_bytes());
+        }
+        let x: Vec<f32> = (0..hidden).map(|i| (i as f32 - 64.0) / 32.0).collect();
+        let fast = q4_dot(&row, &x);
+        let slow = q4_dot_scalar(&row, &x);
+        assert!((fast - slow).abs() < 1e-3, "dot {fast} vs {slow}");
+        let mut out = vec![0f32; hidden];
+        q4_axpy(&row, 2.0, &mut out);
+        let deq = crate::dequant::dequantize(2, &row, hidden).unwrap();
+        for h in 0..hidden {
+            assert!((out[h] - 2.0 * deq[h]).abs() < 1e-4, "axpy[{h}]");
+        }
+    }
+
+    #[test]
     fn convert_and_oracle_synthetic() {
         let dir = std::env::temp_dir().join(format!("tilegguf-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -889,8 +915,21 @@ pub fn run_ffn(
 }
 
 /// Q4_0 row dot product: sum over 32-blocks of d * sum((q-8) * x).
+/// AVX2+FMA path when available (Hamza's machine: 245 ms/token scalar
+/// FFN on Coder 1.5B — compute-bound nibble unpacking, not bandwidth).
 #[inline]
 fn q4_dot(row: &[u8], x: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            return unsafe { q4_dot_avx2(row, x) };
+        }
+    }
+    q4_dot_scalar(row, x)
+}
+
+#[inline]
+fn q4_dot_scalar(row: &[u8], x: &[f32]) -> f32 {
     let mut acc = 0f32;
     for (b, block) in row.chunks_exact(18).enumerate() {
         let d = crate::dequant::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
@@ -940,17 +979,7 @@ fn ffn_q4_parallel(
                             }
                             let down_row = &raw[base + 2 * section + slot * row_bytes
                                 ..base + 2 * section + (slot + 1) * row_bytes];
-                            for (b, block) in down_row.chunks_exact(18).enumerate() {
-                                let d = crate::dequant::f16_to_f32(u16::from_le_bytes([
-                                    block[0], block[1],
-                                ]));
-                                let scale = a * d;
-                                for j in 0..16 {
-                                    out[b * 32 + j] += scale * ((block[2 + j] & 0x0f) as f32 - 8.0);
-                                    out[b * 32 + j + 16] +=
-                                        scale * ((block[2 + j] >> 4) as f32 - 8.0);
-                                }
-                            }
+                            q4_axpy(down_row, a, &mut out);
                         }
                     }
                     out
@@ -966,4 +995,91 @@ fn ffn_q4_parallel(
         }
     }
     out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn unpack_nibbles_avx2(block: &[u8]) -> [std::arch::x86_64::__m256; 4] {
+    use std::arch::x86_64::*;
+    // 16 packed bytes -> low nibbles (weights 0..16), high (16..32),
+    // each as two __m256 of 8 f32 values (q - 8).
+    let packed = _mm_loadu_si128(block.as_ptr().add(2) as *const __m128i);
+    let mask = _mm_set1_epi8(0x0f);
+    let lo = _mm_and_si128(packed, mask);
+    let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask);
+    let eight = _mm256_set1_ps(8.0);
+    let cvt = |v: __m128i| -> [__m256; 2] {
+        let g0 = _mm_cvtepi32_ps(_mm_cvtepu8_epi32(v));
+        let g1 = _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_srli_si128(v, 4)));
+        let g2 = _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_srli_si128(v, 8)));
+        let g3 = _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_srli_si128(v, 12)));
+        let a = _mm256_insertf128_ps(_mm256_castps128_ps256(g0), g1, 1);
+        let b = _mm256_insertf128_ps(_mm256_castps128_ps256(g2), g3, 1);
+        [_mm256_sub_ps(a, eight), _mm256_sub_ps(b, eight)]
+    };
+    let [l0, l1] = cvt(lo);
+    let [h0, h1] = cvt(hi);
+    [l0, l1, h0, h1]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn q4_dot_avx2(row: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let mut acc = _mm256_setzero_ps();
+    for (b, block) in row.chunks_exact(18).enumerate() {
+        let d = crate::dequant::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let qs = unpack_nibbles_avx2(block);
+        let xb = x.as_ptr().add(b * 32);
+        let mut block_acc = _mm256_setzero_ps();
+        for i in 0..4 {
+            let xv = _mm256_loadu_ps(xb.add(i * 8));
+            block_acc = _mm256_fmadd_ps(qs[i], xv, block_acc);
+        }
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), block_acc, acc);
+    }
+    // Horizontal sum.
+    let hi = _mm256_extractf128_ps(acc, 1);
+    let lo = _mm256_castps256_ps128(acc);
+    let sum = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehl_ps(sum, sum);
+    let sums = _mm_add_ps(sum, shuf);
+    let shuf2 = _mm_shuffle_ps(sums, sums, 1);
+    _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn q4_axpy_avx2(row: &[u8], scale_a: f32, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    for (b, block) in row.chunks_exact(18).enumerate() {
+        let d = crate::dequant::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let scale = _mm256_set1_ps(scale_a * d);
+        let qs = unpack_nibbles_avx2(block);
+        let ob = out.as_mut_ptr().add(b * 32);
+        for i in 0..4 {
+            let ov = _mm256_loadu_ps(ob.add(i * 8));
+            let nv = _mm256_fmadd_ps(scale, qs[i], ov);
+            _mm256_storeu_ps(ob.add(i * 8), nv);
+        }
+    }
+}
+
+#[inline]
+fn q4_axpy(row: &[u8], a: f32, out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            unsafe { q4_axpy_avx2(row, a, out) };
+            return;
+        }
+    }
+    for (b, block) in row.chunks_exact(18).enumerate() {
+        let d = crate::dequant::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let scale = a * d;
+        for j in 0..16 {
+            out[b * 32 + j] += scale * ((block[2 + j] & 0x0f) as f32 - 8.0);
+            out[b * 32 + j + 16] += scale * ((block[2 + j] >> 4) as f32 - 8.0);
+        }
+    }
 }
