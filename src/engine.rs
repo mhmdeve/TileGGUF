@@ -382,6 +382,32 @@ impl MatQ4 {
         (packed, scales)
     }
 
+    fn matvec_rows(&self, x: &[f32], start: usize, end: usize, threads: usize) -> Vec<f32> {
+        let q8x = converter::Q8Input::quantize(x);
+        let row_bytes = self.cols / 32 * 18;
+        let count = end.saturating_sub(start);
+        let mut out = vec![0f32; count];
+        if count == 0 {
+            return out;
+        }
+        let chunk_rows = count.div_ceil(threads.max(1));
+        let out_ptr = SyncPtr(out.as_mut_ptr());
+        crate::pool::parallel(threads, &|worker| {
+            let s = start + worker * chunk_rows;
+            let e = (s + chunk_rows).min(end);
+            for row in s..e {
+                // SAFETY: disjoint row ranges per worker.
+                unsafe {
+                    *out_ptr.get().add(row - start) = converter::q4_dot_q8(
+                        &self.data[row * row_bytes..(row + 1) * row_bytes],
+                        &q8x,
+                    );
+                }
+            }
+        });
+        out
+    }
+
     fn matvec(&self, x: &[f32], threads: usize) -> Vec<f32> {
         let q8x = converter::Q8Input::quantize(x);
         let row_bytes = self.cols / 32 * 18;
@@ -655,6 +681,9 @@ pub struct Model {
     gpu_head: Option<usize>,
     #[cfg(target_os = "linux")]
     gpu_ffn: Option<Vec<(usize, usize, usize, usize)>>,
+    // Per layer: [(matrix id, gpu rows); 4] for Q, K, V, O.
+    #[cfg(target_os = "linux")]
+    gpu_attn: Option<Vec<[(usize, usize); 4]>>,
 }
 
 fn read_tensor_raw(path: &Path, g: &GgufFile, t: &TensorInfo) -> io::Result<Vec<u8>> {
@@ -803,7 +832,7 @@ impl Model {
         }
 
         #[cfg(target_os = "linux")]
-        let (gpu, gpu_head, gpu_ffn) = build_gpu(&lm_head, &ggt, hidden);
+        let (gpu, gpu_head, gpu_ffn, gpu_attn) = build_gpu(&lm_head, &ggt, hidden, &layers);
         Ok(Model {
             tokenizer: Tokenizer::from_gguf(&g),
             hidden,
@@ -824,6 +853,8 @@ impl Model {
             gpu_head,
             #[cfg(target_os = "linux")]
             gpu_ffn,
+            #[cfg(target_os = "linux")]
+            gpu_attn,
         })
     }
 
@@ -873,8 +904,9 @@ impl Model {
             let attn_started = std::time::Instant::now();
             // Attention block.
             let h = self.rms_norm(&x, &layer.attn_norm);
-            let (mut q, mut k, mut v) =
-                matvec_qkv(&layer.wq, &layer.wk, &layer.wv, &h, self.threads);
+            let (mut q, mut k, mut v) = self
+                .gpu_qkv_forward(li, layer, &h)
+                .unwrap_or_else(|| matvec_qkv(&layer.wq, &layer.wk, &layer.wv, &h, self.threads));
             for (dst, b) in q.iter_mut().zip(&layer.bq) {
                 *dst += b;
             }
@@ -916,7 +948,9 @@ impl Model {
                     }
                 }
             }
-            let projected = layer.wo.matvec(&attn_out, self.threads);
+            let projected = self
+                .gpu_o_forward(li, layer, &attn_out)
+                .unwrap_or_else(|| layer.wo.matvec(&attn_out, self.threads));
             for i in 0..hidden {
                 x[i] += projected[i];
             }
@@ -962,6 +996,70 @@ impl Model {
             .unwrap_or_else(|| self.lm_head.matvec(&h, self.threads));
         profile_add(&PROFILE_HEAD_NS, head_started);
         logits
+    }
+
+    #[cfg(target_os = "linux")]
+    fn gpu_qkv_forward(
+        &self,
+        layer_idx: usize,
+        layer: &Layer,
+        h: &[f32],
+    ) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let gpu = self.gpu.as_ref()?;
+        let ids = self.gpu_attn.as_ref()?[layer_idx];
+        let (wq, wk, wv) = match (&layer.wq, &layer.wk, &layer.wv) {
+            (AttnMat::Q4(q), AttnMat::Q4(k), AttnMat::Q4(v)) => (q, k, v),
+            _ => return None,
+        };
+        let mut gpu = gpu.lock().unwrap();
+        gpu.submit(0, ids[0].0, h).ok()?;
+        gpu.submit(1, ids[1].0, h).ok()?;
+        // CPU remainder rows while GPU works.
+        let mut q_tail = wq.matvec_rows(h, ids[0].1, wq.rows, self.threads);
+        let mut k_tail = wk.matvec_rows(h, ids[1].1, wk.rows, self.threads);
+        let mut v_tail = wv.matvec_rows(h, ids[2].1, wv.rows, self.threads);
+        let mut q = vec![0f32; ids[0].1];
+        let mut k = vec![0f32; ids[1].1];
+        let mut v = vec![0f32; ids[2].1];
+        gpu.wait(0, &mut q).ok()?;
+        gpu.wait(1, &mut k).ok()?;
+        gpu.matvec(ids[2].0, h, &mut v).ok()?;
+        q.append(&mut q_tail);
+        k.append(&mut k_tail);
+        v.append(&mut v_tail);
+        Some((q, k, v))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn gpu_qkv_forward(
+        &self,
+        _layer_idx: usize,
+        _layer: &Layer,
+        _h: &[f32],
+    ) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn gpu_o_forward(&self, layer_idx: usize, layer: &Layer, x: &[f32]) -> Option<Vec<f32>> {
+        let gpu = self.gpu.as_ref()?;
+        let ids = self.gpu_attn.as_ref()?[layer_idx];
+        let wo = match &layer.wo {
+            AttnMat::Q4(m) => m,
+            _ => return None,
+        };
+        let mut gpu = gpu.lock().unwrap();
+        gpu.submit(0, ids[3].0, x).ok()?;
+        let mut tail = wo.matvec_rows(x, ids[3].1, wo.rows, self.threads);
+        let mut out = vec![0f32; ids[3].1];
+        gpu.wait(0, &mut out).ok()?;
+        out.append(&mut tail);
+        Some(out)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn gpu_o_forward(&self, _layer_idx: usize, _layer: &Layer, _x: &[f32]) -> Option<Vec<f32>> {
+        None
     }
 
     #[cfg(target_os = "linux")]
@@ -1225,13 +1323,15 @@ fn build_gpu(
     lm_head: &MatQ4,
     ggt: &Option<(GgtFile, Vec<Vec<u8>>)>,
     hidden: usize,
+    layers: &[Layer],
 ) -> (
     Option<std::sync::Mutex<Box<crate::gpu::GpuMatvec>>>,
     Option<usize>,
     Option<Vec<(usize, usize, usize, usize)>>,
+    Option<Vec<[(usize, usize); 4]>>,
 ) {
     if !std::env::var("TILEGGUF_GPU").is_ok_and(|v| v == "1") {
-        return (None, None, None);
+        return (None, None, None, None);
     }
     let want_head = !std::env::var("TILEGGUF_GPU_HEAD").is_ok_and(|v| v == "0");
     let want_ffn = !std::env::var("TILEGGUF_GPU_FFN").is_ok_and(|v| v == "0") && ggt.is_some();
@@ -1239,11 +1339,15 @@ fn build_gpu(
     let max_rows = lm_head.rows.max(intermediate).max(hidden);
     let max_cols = intermediate.max(hidden);
     let layer_count = ggt.as_ref().map(|(g, _)| g.layers.len()).unwrap_or(0);
-    let mut gpu = match crate::gpu::GpuMatvec::new(max_rows, max_cols, 1 + layer_count * 3) {
+    let mut gpu = match crate::gpu::GpuMatvec::new(
+        max_rows,
+        max_cols,
+        1 + layer_count * 3 + layers.len() * 4,
+    ) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("GPU unavailable ({e}); using CPU");
-            return (None, None, None);
+            return (None, None, None, None);
         }
     };
     eprintln!("GPU backend: {}", gpu.device_name());
@@ -1343,8 +1447,60 @@ fn build_gpu(
             eprintln!("GPU FFN upload failed; CPU FFN");
         }
     }
-    if head_id.is_none() && ffn_ids.is_none() {
-        return (None, None, None);
+    // Attention Q/K/V/O split (same fraction as FFN).
+    let mut attn_ids = None;
+    if std::env::var("TILEGGUF_GPU_ATTN").is_ok_and(|v| v == "1") {
+        let split: f32 = std::env::var("TILEGGUF_GPU_SPLIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.85);
+        let mut all = Vec::with_capacity(layers.len());
+        let mut ok = true;
+        for layer in layers {
+            let mut ids = [(0usize, 0usize); 4];
+            for (i, mat) in [&layer.wq, &layer.wk, &layer.wv, &layer.wo]
+                .into_iter()
+                .enumerate()
+            {
+                let m = match mat {
+                    AttnMat::Q4(m) => m,
+                    AttnMat::Q8(_) => {
+                        ok = false;
+                        break;
+                    }
+                };
+                let gpu_rows = ((m.rows as f32 * split).round() as usize).min(m.rows);
+                let row_bytes = m.cols / 32 * 18;
+                let sub = MatQ4 {
+                    rows: gpu_rows,
+                    cols: m.cols,
+                    data: m.data[..gpu_rows * row_bytes].to_vec(),
+                };
+                let (packed, scales) = sub.to_packed();
+                match gpu.upload(gpu_rows, m.cols, &packed, &scales) {
+                    Ok(id) => ids[i] = (id, gpu_rows),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+            all.push(ids);
+        }
+        if ok && !all.is_empty() {
+            attn_ids = Some(all);
+        }
     }
-    (Some(std::sync::Mutex::new(Box::new(gpu))), head_id, ffn_ids)
+    if head_id.is_none() && ffn_ids.is_none() && attn_ids.is_none() {
+        return (None, None, None, None);
+    }
+    (
+        Some(std::sync::Mutex::new(Box::new(gpu))),
+        head_id,
+        ffn_ids,
+        attn_ids,
+    )
 }

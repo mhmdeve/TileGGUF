@@ -369,3 +369,10 @@ outputs summed. Interleaved 40-token generation under load:
 
 Combined beats either alone: FFN -30% vs CPU, total profile
 ~196 vs ~280 ms/token. Default split 0.85 when TILEGGUF_GPU=1.
+
+## 18. Attention GPU split rejected (2026-12-18)
+
+Same split for Q/K/V/O: attention 66.2 ms/token vs 30.4-30.5
+CPU. Four small dispatches per layer (112/token) - dispatch
+overhead swamps the small matrices. TILEGGUF_GPU_ATTN=1 keeps
+it available for bigger models/GPUs; default off.
