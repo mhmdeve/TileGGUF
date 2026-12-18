@@ -1794,7 +1794,7 @@ fn build_gpu(
         let split: f32 = std::env::var("TILEGGUF_GPU_SPLIT")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(0.85);
+            .unwrap_or(0.55);
         eprintln!("GPU/CPU FFN split: GPU {split:.2}");
         let (file, raws) = ggt.as_ref().unwrap();
         let row_bytes = hidden / 32 * 18;
@@ -1886,7 +1886,7 @@ fn build_gpu(
         let split: f32 = std::env::var("TILEGGUF_GPU_SPLIT")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(0.85);
+            .unwrap_or(0.55);
         let mut all = Vec::with_capacity(layers.len());
         let mut ok = true;
         for layer in layers {

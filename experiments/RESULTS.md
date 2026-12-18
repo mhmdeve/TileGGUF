@@ -442,3 +442,11 @@ than packed ls256 on all shapes (e.g. 8960x1536: 7.64 vs
 kernel stays. Clean-clock combined benchmark same day:
 5.10 tok/s, profile attention 26 / FFN 155 / head 15
 ms/token.
+
+## 26. Split re-tune at clean clocks (2026-12-18)
+
+Earlier 0.85 optimum was measured under load/low clocks.
+Interleaved clean-clock sweep: 0.85 -> 5.09-5.12 tok/s,
+0.70 -> 5.48-5.58, 0.60 -> 5.74-5.83, 0.55 -> 5.73-5.75,
+0.50 -> 5.71-5.99, 0.40 -> 5.38-5.64. Default split now
+0.55. FFN 157 -> ~130 ms/token.
