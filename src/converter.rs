@@ -1255,6 +1255,61 @@ fn q4_axpy(row: &[u8], a: f32, out: &mut [f32]) {
     }
 }
 
+fn group_size() -> usize {
+    static GROUP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GROUP.get_or_init(|| {
+        std::env::var("TILEGGUF_GROUP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8)
+            .clamp(1, 8)
+    })
+}
+
+/// Down axpy for a group of neurons sharing one load/store pass over
+/// `out` (per-neuron axpy re-reads and re-writes the whole output
+/// vector for every neuron: gigabytes of cache traffic per token).
+fn q4_axpy_group(rows: &[&[u8]], scales: &[f32], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            unsafe { q4_axpy_group_avx2(rows, scales, out) };
+            return;
+        }
+    }
+    for (row, a) in rows.iter().zip(scales) {
+        q4_axpy(row, *a, out);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn q4_axpy_group_avx2(rows: &[&[u8]], scales: &[f32], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let blocks = rows[0].len() / 18;
+    for b in 0..blocks {
+        let ob = out.as_mut_ptr().add(b * 32);
+        let mut acc = [
+            _mm256_loadu_ps(ob),
+            _mm256_loadu_ps(ob.add(8)),
+            _mm256_loadu_ps(ob.add(16)),
+            _mm256_loadu_ps(ob.add(24)),
+        ];
+        for (row, a) in rows.iter().zip(scales) {
+            let block = &row[b * 18..b * 18 + 18];
+            let d = crate::dequant::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+            let scale = _mm256_set1_ps(a * d);
+            let qs = unpack_nibbles_avx2(block);
+            for i in 0..4 {
+                acc[i] = _mm256_fmadd_ps(scale, qs[i], acc[i]);
+            }
+        }
+        for i in 0..4 {
+            _mm256_storeu_ps(ob.add(i * 8), acc[i]);
+        }
+    }
+}
+
 /// Input quantized to int8 per 32-block (Q8_0 style) for integer
 /// dot products against Q4_0 weights, llama.cpp-style.
 #[derive(Clone)]
@@ -1292,6 +1347,72 @@ impl Q8Input {
 }
 
 #[inline]
+fn fuse_gu_enabled() -> bool {
+    static FUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FUSE.get_or_init(|| std::env::var("TILEGGUF_FUSE_GU").is_ok_and(|v| v == "1"))
+}
+
+/// Gate+up dots sharing quantized-input loads (experiment:
+/// TILEGGUF_FUSE_GU=1).
+fn q4_dot_q8_pair(gate: &[u8], up: &[u8], x: &Q8Input) -> (f32, f32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            return unsafe { q4_dot_q8_pair_avx2(gate, up, x) };
+        }
+    }
+    (q4_dot_q8_scalar(gate, x), q4_dot_q8_scalar(up, x))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn q4_dot_q8_pair_avx2(gate: &[u8], up: &[u8], x: &Q8Input) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let mask = _mm_set1_epi8(0x0f);
+    let ones16 = _mm256_set1_epi16(1);
+    let mut acc_g = _mm256_setzero_ps();
+    let mut acc_u = _mm256_setzero_ps();
+    let blocks = gate.len() / 18;
+    for b in 0..blocks {
+        let xq = _mm256_loadu_si256(x.values.as_ptr().add(b * 32) as *const __m256i);
+        for (row, acc) in [(gate, &mut acc_g), (up, &mut acc_u)] {
+            let block = &row[b * 18..b * 18 + 18];
+            let d = crate::dequant::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+            let packed = _mm_loadu_si128(block.as_ptr().add(2) as *const __m128i);
+            let lo = _mm_and_si128(packed, mask);
+            let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask);
+            let w = _mm256_insertf128_si256(_mm256_castsi128_si256(lo), hi, 1);
+            let pairs = _mm256_maddubs_epi16(w, xq);
+            let quads = _mm256_madd_epi16(pairs, ones16);
+            let scale = _mm256_set1_ps(d * x.scales[b]);
+            *acc = _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(quads), *acc);
+            *acc = _mm256_add_ps(
+                *acc,
+                _mm256_set_ps(
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    -8.0 * d * x.scales[b] * x.sums[b] as f32,
+                ),
+            );
+        }
+    }
+    let reduce = |acc: __m256| -> f32 {
+        let hi = _mm256_extractf128_ps(acc, 1);
+        let lo = _mm256_castps256_ps128(acc);
+        let sum = _mm_add_ps(lo, hi);
+        let shuf = _mm_movehl_ps(sum, sum);
+        let sums = _mm_add_ps(sum, shuf);
+        let shuf2 = _mm_shuffle_ps(sums, sums, 1);
+        _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+    };
+    (reduce(acc_g), reduce(acc_u))
+}
+
 pub fn q4_dot_q8(row: &[u8], x: &Q8Input) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
@@ -1478,35 +1599,48 @@ fn ffn_q4_chunk(
         if prefetch_enabled() && tile + stride < end_tile {
             prefetch_tile(raw, (tile + stride) * tile_bytes, tile_bytes);
         }
-        for slot in 0..tile_neurons {
-            let (gate_off, up_off, down_off) = if version == 3 {
-                (
-                    base + slot * 3 * row_bytes,
-                    base + slot * 3 * row_bytes + row_bytes,
-                    base + slot * 3 * row_bytes + 2 * row_bytes,
-                )
-            } else {
-                (
-                    base + slot * row_bytes,
-                    base + section + slot * row_bytes,
-                    base + 2 * section + slot * row_bytes,
-                )
-            };
-            let gate_row = &raw[gate_off..gate_off + row_bytes];
-            let up_row = &raw[up_off..up_off + row_bytes];
-            let (g, u) = if use_f32_kernel() {
-                (q4_dot(gate_row, x), q4_dot(up_row, x))
-            } else {
-                (q4_dot_q8(gate_row, &q8x), q4_dot_q8(up_row, &q8x))
-            };
-            let a = g / (1.0 + (-g).exp()) * u;
-            // Experiment: TILEGGUF_SKIP_A=<threshold> skips the down
-            // axpy for tiny activations (dynamic sparsity).
-            if a == 0.0 || a.abs() < skip_a_threshold() {
-                continue;
+        let group = group_size();
+        let mut slot = 0;
+        while slot < tile_neurons {
+            let group_end = (slot + group).min(tile_neurons);
+            let mut rows: Vec<&[u8]> = Vec::with_capacity(group);
+            let mut scales: Vec<f32> = Vec::with_capacity(group);
+            for s in slot..group_end {
+                let (gate_off, up_off, down_off) = if version == 3 {
+                    (
+                        base + s * 3 * row_bytes,
+                        base + s * 3 * row_bytes + row_bytes,
+                        base + s * 3 * row_bytes + 2 * row_bytes,
+                    )
+                } else {
+                    (
+                        base + s * row_bytes,
+                        base + section + s * row_bytes,
+                        base + 2 * section + s * row_bytes,
+                    )
+                };
+                let gate_row = &raw[gate_off..gate_off + row_bytes];
+                let up_row = &raw[up_off..up_off + row_bytes];
+                let (g, u) = if use_f32_kernel() {
+                    (q4_dot(gate_row, x), q4_dot(up_row, x))
+                } else if fuse_gu_enabled() {
+                    q4_dot_q8_pair(gate_row, up_row, &q8x)
+                } else {
+                    (q4_dot_q8(gate_row, &q8x), q4_dot_q8(up_row, &q8x))
+                };
+                let a = g / (1.0 + (-g).exp()) * u;
+                // Experiment: TILEGGUF_SKIP_A=<threshold> skips the
+                // down axpy for tiny activations (dynamic sparsity).
+                if a == 0.0 || a.abs() < skip_a_threshold() {
+                    continue;
+                }
+                rows.push(&raw[down_off..down_off + row_bytes]);
+                scales.push(a);
             }
-            let down_row = &raw[down_off..down_off + row_bytes];
-            q4_axpy(down_row, a, &mut out);
+            if !rows.is_empty() {
+                q4_axpy_group(&rows, &scales, &mut out);
+            }
+            slot = group_end;
         }
         tile += stride;
     }

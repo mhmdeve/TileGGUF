@@ -269,3 +269,18 @@ dominated by transient f32 dequantization of the embedding at
 load. Row-streaming load (dequantize per row into Q8/Q4) cut
 peak to 1.19 GB. Steady state approx: tiles 620 MiB + embedding
 Q8 249 MB + LM head Q4 124 MB + attention Q4 ~83 MB + tokenizer.
+
+## 11. Grouped down-axpy + fused gate/up (2026-12-18, Kubuntu)
+
+Grouped down-axpy (TILEGGUF_GROUP, default now 8): neurons in a
+group share one load/store pass over the output vector instead of
+re-reading/re-writing it per neuron. Kubuntu interleaved pairs
+(load avg ~2.4-3.1, noisy): group1 216.8/213.9 vs group8
+204.0/214.8/184.7 ms/token; group8 won every pair (~6-14%).
+VM was tied. Fused gate+up dot (TILEGGUF_FUSE_GU=1, shared
+quantized-input loads) was inconclusive under load; stays opt-in.
+
+Note: a Linux kernel module would not raise RAM bandwidth —
+17.2 GB/s was measured from userspace; the wall is CPU math per
+byte in our compute kernel, not OS access. Hamza set the CPU
+governor to performance and vm.swappiness=10 for steadier runs.
