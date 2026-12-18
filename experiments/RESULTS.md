@@ -226,3 +226,23 @@ the v3 speed measurements remain valid (same bytes/layout).
 Qwen2.5-0.5B-Instruct + v3 tiles on the shared VM: coherent chat
 ("What is the capital of France?" -> "Paris"), ~5 tok/s including
 prompt processing. Hamza's Kubuntu number pending.
+
+Kubuntu confirmation (Hamza, Qwen2.5-Coder-1.5B, 128 tokens):
+3.82 tok/s with Q8 LM head -> 4.44 tok/s after Q4 LM head
+(profile ms/token: attention 59.8, FFN 141.2, LM head 23.9).
+Q4 attention vs Q8 attention, alternating A/B run by Dash over
+SSH on the same machine: Q4 71.5/72.7 vs Q8 74.4/74.3 ms/token
+attention, so Q4 stays default (TILEGGUF_ATTN=q8 restores Q8).
+Single runs across time drift with machine load/thermal state;
+only interleaved A/B numbers decide defaults.
+
+Fused QKV dispatch (prepared, Kubuntu A/B pending): Q/K/V share
+one input, so they now run as one parallel dispatch over the
+concatenated row space with the input quantized once, instead of
+three scoped spawns (K/V are only kv_heads*head_dim rows, so
+their spawns were mostly overhead). Same row dots; unit test
+proves fused == separate for Q4 and Q8 with uneven rows.
+TILEGGUF_FUSE_QKV=0 restores the old path. Shared-VM alternating
+A/B (0.5B, attention ms/token): unfused 30.5/38.0, fused
+18.3/33.6 — directionally better both pairs, VM noise too large
+to quote a percentage; Kubuntu interleaved A/B decides.
