@@ -314,3 +314,24 @@ libvulkan, embedded SPIR-V) + `gpu-bench`:
 CPU FFN effective ~5.2 GB/s still beats naive GPU kernel;
 GPU value needs a better kernel (vectorized loads/unpack)
 running in parallel with CPU, sharing RAM bandwidth.
+
+## 14. Tile size sweep (2026-12-18, Kubuntu interleaved)
+
+FFN ms/token, repeat 5, tokens 50: tile128 169.8 vs tile64
+170.5 (tied); tile64 170.9 vs tile256 180.6. Default tile 128
+stays; 256 is worse, 64 gives nothing at keep-100% (its oracle
+error advantage only matters when skipping tiles).
+
+## 15. GPU packed kernel breakthrough (2026-12-18, UHD 620)
+
+Repacked layout (u32 per 8 nibbles + separate f16 scales,
+vec4 input loads, dot products) vs naive Q4_0-block shader,
+50 iters, two runs:
+- 8960x1536: packed 0.96-1.03 ms (7.5-8.1 GB/s) vs q4 3.2 ms
+- 1536x8960: packed 1.02-1.13 ms (6.8-7.6 GB/s) vs q4 2.9 ms
+- 151936x1536 (LM head): packed 10.0-10.1 ms (13.0 GB/s)
+  vs q4 44.6 ms; CPU LM head was ~24 ms/token.
+
+The iGPU now beats CPU effective bandwidth (~5.2 GB/s) on
+matvec shapes. Next: persistent GPU buffers + unified
+CPU+GPU split (all resources together, per Hamza's goal).

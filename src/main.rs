@@ -703,16 +703,21 @@ fn cmd_gpu_bench(_args: &[String]) {
             Ok(g) => {
                 println!("GPU: {}", g.device_name);
                 for (rows, cols) in [(8960usize, 1536usize), (1536, 8960), (151936, 1536)] {
-                    match g.bench_q4_matvec(rows, cols, 50) {
-                        Ok((ms, sample)) => {
-                            let bytes = rows * (cols / 32 * 18);
-                            println!(
-                                "Q4 matvec {rows}x{cols}: {ms:.3} ms ({:.2} GB/s) sample {:?}",
+                    for (label, result) in [
+                        ("q4", g.bench_q4_matvec(rows, cols, 50)),
+                        ("packed", g.bench_q4_matvec_packed(rows, cols, 50)),
+                    ] {
+                        match result {
+                            Ok((ms, sample)) => {
+                                let bytes = rows * (cols / 32 * 18);
+                                println!(
+                                "{label} matvec {rows}x{cols}: {ms:.3} ms ({:.2} GB/s) sample {:?}",
                                 bytes as f64 / ms / 1e6,
                                 &sample[..4.min(sample.len())]
                             );
+                            }
+                            Err(e) => println!("gpu bench {label} {rows}x{cols} failed: {e}"),
                         }
-                        Err(e) => println!("gpu bench {rows}x{cols} failed: {e}"),
                     }
                 }
             }

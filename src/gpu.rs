@@ -910,7 +910,73 @@ impl Gpu {
                 *v = ((i % 17) as f32 - 8.0) / 8.0;
             }
         }
-        let spirv: &[u8] = include_bytes!("../shaders/q4_matvec.spv");
+        self.run_compute(
+            &[
+                (wbuf, weight_bytes as u64),
+                (xbuf, (cols * 4) as u64),
+                (ybuf, (rows * 4) as u64),
+            ],
+            include_bytes!("../shaders/q4_matvec.spv"),
+            [rows as u32, cols as u32, row_words as u32],
+            rows,
+            iters,
+            yptr,
+        )
+    }
+
+    /// Repacked layout: u32 per 8 nibbles + separate f16 scales.
+    pub fn bench_q4_matvec_packed(
+        &self,
+        rows: usize,
+        cols: usize,
+        iters: usize,
+    ) -> Result<(f64, Vec<f32>), String> {
+        let weight_bytes = rows * cols / 2;
+        let scale_bytes = rows * (cols / 32) * 2;
+        let (wbuf, _wmem, wptr) = self.make_buffer(weight_bytes as u64)?;
+        let (sbuf, _smem, sptr) = self.make_buffer(scale_bytes as u64)?;
+        let (xbuf, _xmem, xptr) = self.make_buffer((cols * 4) as u64)?;
+        let (ybuf, _ymem, yptr) = self.make_buffer((rows * 4) as u64)?;
+        unsafe {
+            let w = std::slice::from_raw_parts_mut(wptr as *mut u8, weight_bytes);
+            let mut state = 0x12345678u32;
+            for byte in w.iter_mut() {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                *byte = (state >> 24) as u8;
+            }
+            let sc = std::slice::from_raw_parts_mut(sptr as *mut u16, scale_bytes / 2);
+            for v in sc.iter_mut() {
+                *v = 0x1c00;
+            }
+            let x = std::slice::from_raw_parts_mut(xptr as *mut f32, cols);
+            for (i, v) in x.iter_mut().enumerate() {
+                *v = ((i % 17) as f32 - 8.0) / 8.0;
+            }
+        }
+        self.run_compute(
+            &[
+                (wbuf, weight_bytes as u64),
+                (sbuf, scale_bytes as u64),
+                (xbuf, (cols * 4) as u64),
+                (ybuf, (rows * 4) as u64),
+            ],
+            include_bytes!("../shaders/q4_matvec_packed.spv"),
+            [rows as u32, cols as u32, 0],
+            rows,
+            iters,
+            yptr,
+        )
+    }
+
+    fn run_compute(
+        &self,
+        buffers: &[(Handle, u64)],
+        spirv: &[u8],
+        params: [u32; 3],
+        rows: usize,
+        iters: usize,
+        yptr: *mut c_void,
+    ) -> Result<(f64, Vec<f32>), String> {
         unsafe {
             let module_info = ShaderModuleCreateInfo {
                 s_type: 16,
@@ -924,7 +990,8 @@ impl Gpu {
                 vkCreateShaderModule(self.device, &module_info, ptr::null(), &mut module),
                 "shader module",
             )?;
-            let bindings: Vec<DescriptorSetLayoutBinding> = (0..3)
+            let nbuf = buffers.len();
+            let bindings: Vec<DescriptorSetLayoutBinding> = (0..nbuf as u32)
                 .map(|i| DescriptorSetLayoutBinding {
                     binding: i,
                     descriptor_type: STORAGE_BUFFER,
@@ -937,7 +1004,7 @@ impl Gpu {
                 s_type: 32,
                 p_next: ptr::null(),
                 flags: 0,
-                binding_count: 3,
+                binding_count: nbuf as u32,
                 p_bindings: bindings.as_ptr(),
             };
             let mut set_layout: Handle = 0;
@@ -1000,7 +1067,7 @@ impl Gpu {
             )?;
             let pool_size = DescriptorPoolSize {
                 ty: STORAGE_BUFFER,
-                descriptor_count: 3,
+                descriptor_count: nbuf as u32,
             };
             let pool_info = DescriptorPoolCreateInfo {
                 s_type: 33,
@@ -1027,24 +1094,15 @@ impl Gpu {
                 vkAllocateDescriptorSets(self.device, &set_alloc, &mut set),
                 "descriptor set",
             )?;
-            let buffer_infos = [
-                DescriptorBufferInfo {
-                    buffer: wbuf,
+            let buffer_infos: Vec<DescriptorBufferInfo> = buffers
+                .iter()
+                .map(|&(buffer, range)| DescriptorBufferInfo {
+                    buffer,
                     offset: 0,
-                    range: weight_bytes as u64,
-                },
-                DescriptorBufferInfo {
-                    buffer: xbuf,
-                    offset: 0,
-                    range: (cols * 4) as u64,
-                },
-                DescriptorBufferInfo {
-                    buffer: ybuf,
-                    offset: 0,
-                    range: (rows * 4) as u64,
-                },
-            ];
-            let writes: Vec<WriteDescriptorSet> = (0..3)
+                    range,
+                })
+                .collect();
+            let writes: Vec<WriteDescriptorSet> = (0..nbuf)
                 .map(|i| WriteDescriptorSet {
                     s_type: 35,
                     p_next: ptr::null(),
@@ -1058,7 +1116,7 @@ impl Gpu {
                     p_texel_buffer_view: ptr::null(),
                 })
                 .collect();
-            vkUpdateDescriptorSets(self.device, 3, writes.as_ptr(), 0, ptr::null());
+            vkUpdateDescriptorSets(self.device, nbuf as u32, writes.as_ptr(), 0, ptr::null());
 
             let cmd_pool_info = CommandPoolCreateInfo {
                 s_type: 39,
@@ -1092,7 +1150,6 @@ impl Gpu {
             check(vkBeginCommandBuffer(cmd, &begin), "begin cmd")?;
             vkCmdBindPipeline(cmd, 1, pipeline);
             vkCmdBindDescriptorSets(cmd, 1, pipe_layout, 0, 1, &set, 0, ptr::null());
-            let params = [rows as u32, cols as u32, row_words as u32];
             vkCmdPushConstants(
                 cmd,
                 pipe_layout,
