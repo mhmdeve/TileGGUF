@@ -11,15 +11,20 @@ use crate::plan::{plan, PlanInput};
 
 pub fn serve(port: u16, model: Option<String>) -> std::io::Result<()> {
     let _ = std::fs::create_dir_all(data_dir().join("models"));
+    // CLI model wins; otherwise auto-load last used model.
+    let model = model.or_else(|| config_get("model"));
     if let Some(m) = model {
-        // CLI model: remember it and auto-load in background.
-        save_config(&[("model", &m)]);
-        let body = format!(
-            "path={}&gpu={}",
-            url_encode(&m),
-            config_get("gpu").unwrap_or_else(|| "1".into())
-        );
-        let _ = chat_load(&body);
+        if !std::path::Path::new(&m).exists() {
+            // Stale saved path: skip auto-load.
+        } else {
+            save_config(&[("model", &m)]);
+            let body = format!(
+                "path={}&gpu={}",
+                url_encode(&m),
+                config_get("gpu").unwrap_or_else(|| "1".into())
+            );
+            let _ = chat_load(&body);
+        }
     }
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     println!("TileGGUF GUI: http://127.0.0.1:{port}/  (Ctrl+C to stop)");
