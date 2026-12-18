@@ -1129,6 +1129,192 @@ impl Model {
         None
     }
 
+    /// Batched forward for speculative verification: attention
+    /// runs per token (KV appends in order), FFN and LM head
+    /// read their weights once for the whole batch on GPU.
+    pub fn forward_batch(&self, tokens: &[u32], pos: usize, kv: &mut KvCache) -> Vec<Vec<f32>> {
+        let hidden = self.hidden;
+        let batch = tokens.len();
+        let mut xs: Vec<Vec<f32>> = tokens
+            .iter()
+            .map(|&t| self.embedding.row_f32(t as usize))
+            .collect();
+        for (li, layer) in self.layers.iter().enumerate() {
+            // Attention per token.
+            for (i, x) in xs.iter_mut().enumerate() {
+                let h = self.rms_norm(x, &layer.attn_norm);
+                let (mut q, mut k, mut v) =
+                    matvec_qkv(&layer.wq, &layer.wk, &layer.wv, &h, self.threads);
+                for (dst, b) in q.iter_mut().zip(&layer.bq) {
+                    *dst += b;
+                }
+                for (dst, b) in k.iter_mut().zip(&layer.bk) {
+                    *dst += b;
+                }
+                for (dst, b) in v.iter_mut().zip(&layer.bv) {
+                    *dst += b;
+                }
+                self.apply_rope(&mut q, pos + i, self.heads);
+                self.apply_rope(&mut k, pos + i, self.kv_heads);
+                kv.push(li, &k, &v);
+                let group = self.heads / self.kv_heads;
+                let scale = 1.0 / (self.head_dim as f32).sqrt();
+                let mut attn_out = vec![0f32; hidden];
+                for head in 0..self.heads {
+                    let kv_head = head / group;
+                    let q_head = &q[head * self.head_dim..(head + 1) * self.head_dim];
+                    let seq = kv.len(li);
+                    let mut scores = vec![0f32; seq];
+                    for t in 0..seq {
+                        let k_vec = kv.k(li, t, kv_head, self.head_dim);
+                        scores[t] =
+                            q_head.iter().zip(k_vec).map(|(a, b)| a * b).sum::<f32>() * scale;
+                    }
+                    let max = scores.iter().fold(f32::MIN, |m, s| m.max(*s));
+                    let mut sum = 0f32;
+                    for sc in scores.iter_mut() {
+                        *sc = (*sc - max).exp();
+                        sum += *sc;
+                    }
+                    for sc in scores.iter_mut() {
+                        *sc /= sum;
+                    }
+                    for t in 0..seq {
+                        let v_vec = kv.v(li, t, kv_head, self.head_dim);
+                        for d in 0..self.head_dim {
+                            attn_out[head * self.head_dim + d] += scores[t] * v_vec[d];
+                        }
+                    }
+                }
+                let projected = layer.wo.matvec(&attn_out, self.threads);
+                for j in 0..hidden {
+                    x[j] += projected[j];
+                }
+            }
+            // FFN batch.
+            let hs: Vec<Vec<f32>> = xs
+                .iter()
+                .map(|x| self.rms_norm(x, &layer.ffn_norm))
+                .collect();
+            let outs = self.gpu_ffn_batch(li, &hs).unwrap_or_else(|| {
+                hs.iter()
+                    .map(|h| {
+                        if let Some((ggt, raws)) = &self.ggt {
+                            converter::ffn_tiles_single(
+                                &raws[li],
+                                h,
+                                hidden,
+                                ggt.tile_neurons,
+                                ggt.layers[li].tiles as usize,
+                                self.threads,
+                                ggt.version,
+                            )
+                        } else {
+                            let (gate, up, down) = layer.ffn.as_ref().unwrap();
+                            let g = gate.matvec(h, self.threads);
+                            let u = up.matvec(h, self.threads);
+                            let a: Vec<f32> = g
+                                .iter()
+                                .zip(&u)
+                                .map(|(gv, uv)| gv / (1.0 + (-gv).exp()) * uv)
+                                .collect();
+                            down.matvec(&a, self.threads)
+                        }
+                    })
+                    .collect()
+            });
+            for (x, out) in xs.iter_mut().zip(&outs) {
+                for j in 0..hidden {
+                    x[j] += out[j];
+                }
+            }
+            let _ = batch;
+        }
+        let hs: Vec<Vec<f32>> = xs
+            .iter()
+            .map(|x| self.rms_norm(x, &self.output_norm))
+            .collect();
+        self.gpu_head_batch(&hs).unwrap_or_else(|| {
+            hs.iter()
+                .map(|h| self.lm_head.matvec(h, self.threads))
+                .collect()
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn gpu_ffn_batch(&self, layer: usize, hs: &[Vec<f32>]) -> Option<Vec<Vec<f32>>> {
+        let gpu = self.gpu.as_ref()?;
+        let (gate_id, up_id, down_id, gpu_neurons) = self.gpu_ffn.as_ref()?[layer];
+        let (ggt, raws) = self.ggt.as_ref()?;
+        let batch = hs.len();
+        let flat: Vec<f32> = hs.iter().flat_map(|h| h.iter().copied()).collect();
+        let mut g = vec![0f32; batch * gpu_neurons];
+        let mut u = vec![0f32; batch * gpu_neurons];
+        let mut out = vec![0f32; batch * self.hidden];
+        let mut gpu = gpu.lock().unwrap();
+        gpu.matvec_batch(gate_id, &flat, &mut g, batch).ok()?;
+        gpu.matvec_batch(up_id, &flat, &mut u, batch).ok()?;
+        let skip_a: f32 = std::env::var("TILEGGUF_SKIP_A")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.03);
+        let a: Vec<f32> = g
+            .iter()
+            .zip(&u)
+            .map(|(gv, uv)| {
+                let act = gv / (1.0 + (-gv).exp()) * uv;
+                if act.abs() < skip_a {
+                    0.0
+                } else {
+                    act
+                }
+            })
+            .collect();
+        gpu.matvec_batch(down_id, &a, &mut out, batch).ok()?;
+        drop(gpu);
+        let gpu_tiles = gpu_neurons / ggt.tile_neurons;
+        let mut outs: Vec<Vec<f32>> = out.chunks(self.hidden).map(|c| c.to_vec()).collect();
+        for (i, h) in hs.iter().enumerate() {
+            let cpu_out = converter::ffn_tiles_range(
+                &raws[layer],
+                h,
+                self.hidden,
+                ggt.tile_neurons,
+                gpu_tiles,
+                ggt.layers[layer].tiles as usize,
+                self.threads,
+                ggt.version,
+            );
+            for (o, c) in outs[i].iter_mut().zip(&cpu_out) {
+                *o += c;
+            }
+        }
+        Some(outs)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn gpu_ffn_batch(&self, _layer: usize, _hs: &[Vec<f32>]) -> Option<Vec<Vec<f32>>> {
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn gpu_head_batch(&self, hs: &[Vec<f32>]) -> Option<Vec<Vec<f32>>> {
+        let (gpu, id) = (self.gpu.as_ref()?, self.gpu_head?);
+        let batch = hs.len();
+        let flat: Vec<f32> = hs.iter().flat_map(|h| h.iter().copied()).collect();
+        let mut out = vec![0f32; batch * self.lm_head.rows];
+        gpu.lock()
+            .unwrap()
+            .matvec_batch(id, &flat, &mut out, batch)
+            .ok()?;
+        Some(out.chunks(self.lm_head.rows).map(|c| c.to_vec()).collect())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn gpu_head_batch(&self, _hs: &[Vec<f32>]) -> Option<Vec<Vec<f32>>> {
+        None
+    }
+
     /// Perplexity of `ids` under the model (teacher forcing).
     pub fn perplexity(&self, ids: &[u32]) -> f64 {
         let mut kv = KvCache::new(self.layers.len(), self.kv_heads * self.head_dim);
@@ -1161,24 +1347,70 @@ impl Model {
         }
         let mut generated = Vec::new();
         let mut pos = prompt_ids.len();
-        for _ in 0..max_tokens {
+        let spec = temperature == 0.0 && std::env::var("TILEGGUF_SPEC").is_ok_and(|v| v == "1");
+        let (mut spec_proposed, mut spec_accepted) = (0usize, 0usize);
+        while generated.len() < max_tokens {
             let next = if temperature > 0.0 {
                 sample_top_k(&logits, temperature, 40)
             } else {
-                logits
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                    .map(|(i, _)| i as u32)
-                    .unwrap_or(self.tokenizer.eos_id)
+                argmax(&logits).unwrap_or(self.tokenizer.eos_id)
             };
             if next == self.tokenizer.eos_id {
                 break;
             }
             generated.push(next);
             on_token(next);
-            logits = self.forward(next, pos, &mut kv);
-            pos += 1;
+            if generated.len() >= max_tokens {
+                break;
+            }
+            // Prompt-lookup speculative decoding (greedy): propose
+            // continuation from an earlier n-gram match in the
+            // history, verify token by token. Accepted drafts and
+            // the bonus token share verification forwards; a
+            // rejected draft was never forwarded, so no KV
+            // rollback is needed.
+            let proposal = if spec {
+                let mut history: Vec<u32> = prompt_ids.to_vec();
+                history.extend_from_slice(&generated);
+                prompt_lookup(&history, 4)
+            } else {
+                Vec::new()
+            };
+            if proposal.is_empty() {
+                logits = self.forward(next, pos, &mut kv);
+                pos += 1;
+            } else {
+                // Batched verification: one forward_batch over
+                // [next, draft...] reads FFN/head weights once.
+                spec_proposed += proposal.len();
+                let mut batch_tokens = vec![next];
+                batch_tokens.extend_from_slice(&proposal);
+                let batch_logits = self.forward_batch(&batch_tokens, pos, &mut kv);
+                let mut accepted = 0usize;
+                for (i, draft) in proposal.iter().enumerate() {
+                    if generated.len() >= max_tokens {
+                        break;
+                    }
+                    let predicted = argmax(&batch_logits[i]).unwrap_or(self.tokenizer.eos_id);
+                    if predicted != *draft {
+                        break;
+                    }
+                    accepted += 1;
+                    spec_accepted += 1;
+                    generated.push(*draft);
+                    on_token(*draft);
+                    if *draft == self.tokenizer.eos_id {
+                        break;
+                    }
+                }
+                // Roll back KV for rejected draft positions.
+                kv.truncate(pos + 1 + accepted);
+                logits = batch_logits[accepted].clone();
+                pos += 1 + accepted;
+            }
+        }
+        if spec {
+            eprintln!("speculative: proposed {spec_proposed}, accepted {spec_accepted}");
         }
         generated
     }
@@ -1202,6 +1434,12 @@ impl KvCache {
         self.k[layer].extend_from_slice(k);
         self.v[layer].extend_from_slice(v);
     }
+    fn truncate(&mut self, len: usize) {
+        for layer in 0..self.k.len() {
+            self.k[layer].truncate(len * self.kv_dim);
+            self.v[layer].truncate(len * self.kv_dim);
+        }
+    }
     fn len(&self, layer: usize) -> usize {
         self.k[layer].len() / self.kv_dim
     }
@@ -1213,6 +1451,36 @@ impl KvCache {
         let start = t * self.kv_dim + head * head_dim;
         &self.v[layer][start..start + head_dim]
     }
+}
+
+fn argmax(logits: &[f32]) -> Option<u32> {
+    logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+        .map(|(i, _)| i as u32)
+}
+
+/// Prompt lookup: find the most recent earlier occurrence of
+/// the last 3 history tokens and propose what followed it.
+fn prompt_lookup(history: &[u32], max_propose: usize) -> Vec<u32> {
+    let n = 3;
+    if history.len() < n + 1 {
+        return Vec::new();
+    }
+    let suffix = &history[history.len() - n..];
+    // Search backwards, excluding the suffix occurrence itself.
+    for start in (0..history.len() - n).rev() {
+        if &history[start..start + n] == suffix {
+            let from = start + n;
+            let to = (from + max_propose).min(history.len());
+            if from < to {
+                return history[from..to].to_vec();
+            }
+            return Vec::new();
+        }
+    }
+    Vec::new()
 }
 
 fn sample_top_k(logits: &[f32], temperature: f32, top_k: usize) -> u32 {
@@ -1287,6 +1555,14 @@ mod tests {
     }
 
     #[test]
+    fn prompt_lookup_proposes_continuation() {
+        let history = vec![1, 2, 3, 4, 5, 6, 1, 2, 3];
+        assert_eq!(prompt_lookup(&history, 4), vec![4, 5, 6, 1]);
+        assert!(prompt_lookup(&[9, 9, 9], 4).is_empty());
+        assert!(prompt_lookup(&[1, 2, 3, 4], 4).is_empty());
+    }
+
+    #[test]
     fn packed_layout_matches_q4_matvec() {
         let (rows, cols) = (13, 96);
         let vals = values(rows, cols, 7.0);
@@ -1330,7 +1606,9 @@ fn build_gpu(
     Option<Vec<(usize, usize, usize, usize)>>,
     Option<Vec<[(usize, usize); 4]>>,
 ) {
-    if !std::env::var("TILEGGUF_GPU").is_ok_and(|v| v == "1") {
+    // Combined CPU+GPU is the default when a real GPU exists;
+    // TILEGGUF_GPU=0 forces CPU only.
+    if std::env::var("TILEGGUF_GPU").is_ok_and(|v| v == "0") {
         return (None, None, None, None);
     }
     let want_head = !std::env::var("TILEGGUF_GPU_HEAD").is_ok_and(|v| v == "0");

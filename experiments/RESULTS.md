@@ -376,3 +376,19 @@ Same split for Q/K/V/O: attention 66.2 ms/token vs 30.4-30.5
 CPU. Four small dispatches per layer (112/token) - dispatch
 overhead swamps the small matrices. TILEGGUF_GPU_ATTN=1 keeps
 it available for bigger models/GPUs; default off.
+
+## 19. Combined default + speculative prototype (2026-12-18)
+
+Combined CPU+GPU is now default when a real Vulkan GPU exists
+(CPU software devices rejected; TILEGGUF_GPU=0 forces CPU).
+VM fallback verified (no GPU -> CPU, correct output).
+
+Prompt-lookup speculative decoding (TILEGGUF_SPEC=1, greedy):
+n-gram proposals verified with batched forward (GPU batch
+shader reads FFN/head weights once per batch, KV rollback on
+rejection). Correctness: identical greedy output vs no-spec
+on VM; Coder code prompt proposed 16, accepted 11.
+Speed: no gain measured (3.04-3.05 vs 3.07 tok/s interleaved
+under thermal drift) - proposals are rare in non-repetitive
+text and attention still scales per verified token. Kept
+opt-in; a cheap draft model is the missing piece.

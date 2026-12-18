@@ -769,9 +769,9 @@ impl Gpu {
                     chosen_name = name;
                     break;
                 }
-                if chosen_name.is_empty() {
-                    chosen_name = name;
-                }
+            }
+            if chosen_name.is_empty() {
+                return Err("no integrated/discrete Vulkan GPU".into());
             }
             let mut qcount = 0u32;
             vkGetPhysicalDeviceQueueFamilyProperties(chosen, &mut qcount, ptr::null_mut());
@@ -1221,6 +1221,7 @@ impl Gpu {
 pub struct GpuMatvec {
     gpu: Gpu,
     pipeline: Handle,
+    batch_pipeline: Handle,
     pipe_layout: Handle,
     set_layout: Handle,
     pool: Handle,
@@ -1232,8 +1233,12 @@ pub struct GpuMatvec {
     ybuf: [Handle; 2],
     yptr: [*mut c_void; 2],
     ycap: usize,
-    // wbuf,sbuf,rows,cols,descriptor sets per output slot
-    matrices: Vec<(Handle, Handle, usize, usize, [Handle; 2])>,
+    bxbuf: Handle,
+    bxptr: *mut c_void,
+    bybuf: Handle,
+    byptr: *mut c_void,
+    // wbuf,sbuf,rows,cols,descriptor sets per output slot,batch set
+    matrices: Vec<(Handle, Handle, usize, usize, [Handle; 2], Handle)>,
 }
 
 // SAFETY: used from one thread at a time by the engine; Vulkan
@@ -1247,6 +1252,9 @@ impl GpuMatvec {
         let (xbuf, _xm, xptr) = gpu.make_buffer((max_cols * 4) as u64)?;
         let (ybuf0, _ym0, yptr0) = gpu.make_buffer((max_rows * 4) as u64)?;
         let (ybuf1, _ym1, yptr1) = gpu.make_buffer((max_rows * 4) as u64)?;
+        // Batch buffers for speculative verification (max 8).
+        let (bxbuf, _bxm, bxptr) = gpu.make_buffer((max_cols * 8 * 4) as u64)?;
+        let (bybuf, _bym, byptr) = gpu.make_buffer((max_rows * 8 * 4) as u64)?;
         unsafe {
             let spirv: &[u8] = include_bytes!("../shaders/q4_matvec_packed.spv");
             let module_info = ShaderModuleCreateInfo {
@@ -1330,15 +1338,63 @@ impl GpuMatvec {
                 vkCreateComputePipelines(gpu.device, 0, 1, &pipe_info, ptr::null(), &mut pipeline),
                 "pipeline",
             )?;
+            let batch_spirv: &[u8] = include_bytes!("../shaders/q4_matvec_batch.spv");
+            let batch_module_info = ShaderModuleCreateInfo {
+                s_type: 16,
+                p_next: ptr::null(),
+                flags: 0,
+                code_size: batch_spirv.len(),
+                p_code: batch_spirv.as_ptr() as *const u32,
+            };
+            let mut batch_module: Handle = 0;
+            check(
+                vkCreateShaderModule(
+                    gpu.device,
+                    &batch_module_info,
+                    ptr::null(),
+                    &mut batch_module,
+                ),
+                "batch shader module",
+            )?;
+            let batch_pipe_info = ComputePipelineCreateInfo {
+                s_type: 29,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: PipelineShaderStageCreateInfo {
+                    s_type: 18,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    stage: COMPUTE_STAGE,
+                    module: batch_module,
+                    p_name: main_name.as_ptr(),
+                    p_specialization_info: ptr::null(),
+                },
+                layout: pipe_layout,
+                base_pipeline_handle: 0,
+                base_pipeline_index: -1,
+                _pad: 0,
+            };
+            let mut batch_pipeline: Handle = 0;
+            check(
+                vkCreateComputePipelines(
+                    gpu.device,
+                    0,
+                    1,
+                    &batch_pipe_info,
+                    ptr::null(),
+                    &mut batch_pipeline,
+                ),
+                "batch pipeline",
+            )?;
             let pool_size = DescriptorPoolSize {
                 ty: STORAGE_BUFFER,
-                descriptor_count: (max_matrices * 8) as u32,
+                descriptor_count: (max_matrices * 12) as u32,
             };
             let pool_info = DescriptorPoolCreateInfo {
                 s_type: 33,
                 p_next: ptr::null(),
                 flags: 0,
-                max_sets: (max_matrices * 2) as u32,
+                max_sets: (max_matrices * 3) as u32,
                 pool_size_count: 1,
                 p_pool_sizes: &pool_size,
             };
@@ -1385,6 +1441,7 @@ impl GpuMatvec {
             Ok(GpuMatvec {
                 gpu,
                 pipeline,
+                batch_pipeline,
                 pipe_layout,
                 set_layout,
                 pool,
@@ -1395,6 +1452,10 @@ impl GpuMatvec {
                 xcap: max_cols,
                 ybuf: [ybuf0, ybuf1],
                 yptr: [yptr0, yptr1],
+                bxbuf,
+                bxptr,
+                bybuf,
+                byptr,
                 ycap: max_rows,
                 matrices: Vec::new(),
             })
@@ -1475,7 +1536,61 @@ impl GpuMatvec {
                     .collect();
                 vkUpdateDescriptorSets(self.gpu.device, 4, writes.as_ptr(), 0, ptr::null());
             }
-            self.matrices.push((wbuf, sbuf, rows, cols, sets));
+            // Batch descriptor set (batch x/y buffers).
+            let batch_set = {
+                let set_alloc = DescriptorSetAllocateInfo {
+                    s_type: 34,
+                    p_next: ptr::null(),
+                    descriptor_pool: self.pool,
+                    descriptor_set_count: 1,
+                    p_set_layouts: &self.set_layout,
+                };
+                let mut set: Handle = 0;
+                check(
+                    vkAllocateDescriptorSets(self.gpu.device, &set_alloc, &mut set),
+                    "batch descriptor set",
+                )?;
+                let infos = [
+                    DescriptorBufferInfo {
+                        buffer: wbuf,
+                        offset: 0,
+                        range: packed.len() as u64,
+                    },
+                    DescriptorBufferInfo {
+                        buffer: sbuf,
+                        offset: 0,
+                        range: (scales.len() * 2) as u64,
+                    },
+                    DescriptorBufferInfo {
+                        buffer: self.bxbuf,
+                        offset: 0,
+                        range: (self.xcap * 8 * 4) as u64,
+                    },
+                    DescriptorBufferInfo {
+                        buffer: self.bybuf,
+                        offset: 0,
+                        range: (self.ycap * 8 * 4) as u64,
+                    },
+                ];
+                let writes: Vec<WriteDescriptorSet> = (0..4)
+                    .map(|i| WriteDescriptorSet {
+                        s_type: 35,
+                        p_next: ptr::null(),
+                        dst_set: set,
+                        dst_binding: i as u32,
+                        dst_array_element: 0,
+                        descriptor_count: 1,
+                        descriptor_type: STORAGE_BUFFER,
+                        p_image_info: ptr::null(),
+                        p_buffer_info: &infos[i],
+                        p_texel_buffer_view: ptr::null(),
+                    })
+                    .collect();
+                vkUpdateDescriptorSets(self.gpu.device, 4, writes.as_ptr(), 0, ptr::null());
+                set
+            };
+            self.matrices
+                .push((wbuf, sbuf, rows, cols, sets, batch_set));
             Ok(self.matrices.len() - 1)
         }
     }
@@ -1484,7 +1599,7 @@ impl GpuMatvec {
     /// now, output read later with `wait`. Two slots let gate+up
     /// queue back-to-back while the CPU computes its tile share.
     pub fn submit(&mut self, slot: usize, id: usize, x: &[f32]) -> Result<(), String> {
-        let (_, _, rows, cols, sets) = self.matrices[id];
+        let (_, _, rows, cols, sets, _) = self.matrices[id];
         assert_eq!(x.len(), cols);
         let set = sets[slot];
         let cmd = self.cmd[slot];
@@ -1538,6 +1653,68 @@ impl GpuMatvec {
                 "wait fence",
             )?;
             ptr::copy_nonoverlapping(self.yptr[slot] as *const f32, y.as_mut_ptr(), y.len());
+            Ok(())
+        }
+    }
+
+    /// Batched matvec: `xs` is [batch][cols], `ys` [batch][rows].
+    /// Weights are read once for the whole batch.
+    pub fn matvec_batch(
+        &mut self,
+        id: usize,
+        xs: &[f32],
+        ys: &mut [f32],
+        batch: usize,
+    ) -> Result<(), String> {
+        let (_, _, rows, cols, _, set) = self.matrices[id];
+        assert!(batch >= 1 && batch <= 8);
+        assert_eq!(xs.len(), batch * cols);
+        assert_eq!(ys.len(), batch * rows);
+        let cmd = self.cmd[0];
+        unsafe {
+            ptr::copy_nonoverlapping(xs.as_ptr(), self.bxptr as *mut f32, xs.len());
+            check(vkResetCommandBuffer(cmd, 0), "reset cmd")?;
+            let begin = CommandBufferBeginInfo {
+                s_type: 42,
+                p_next: ptr::null(),
+                flags: 0,
+                p_inheritance_info: ptr::null(),
+            };
+            check(vkBeginCommandBuffer(cmd, &begin), "begin cmd")?;
+            vkCmdBindPipeline(cmd, 1, self.batch_pipeline);
+            vkCmdBindDescriptorSets(cmd, 1, self.pipe_layout, 0, 1, &set, 0, ptr::null());
+            let params = [rows as u32, cols as u32, batch as u32];
+            vkCmdPushConstants(
+                cmd,
+                self.pipe_layout,
+                COMPUTE_STAGE,
+                0,
+                12,
+                params.as_ptr() as *const c_void,
+            );
+            vkCmdDispatch(cmd, (rows as u32).div_ceil(256), 1, 1);
+            check(vkEndCommandBuffer(cmd), "end cmd")?;
+            let submit = SubmitInfo {
+                s_type: 4,
+                p_next: ptr::null(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: ptr::null(),
+                p_wait_dst_stage_mask: ptr::null(),
+                command_buffer_count: 1,
+                p_command_buffers: &cmd,
+                signal_semaphore_count: 0,
+                p_signal_semaphores: ptr::null(),
+            };
+            vkResetFences(self.gpu.device, 1, &self.fence[0]);
+            check(
+                vkQueueSubmit(self.gpu.queue, 1, &submit, self.fence[0]),
+                "submit",
+            )?;
+            check(
+                vkWaitForFences(self.gpu.device, 1, &self.fence[0], 1, u64::MAX),
+                "wait fence",
+            )?;
+            ptr::copy_nonoverlapping(self.byptr as *const f32, ys.as_mut_ptr(), ys.len());
             Ok(())
         }
     }
