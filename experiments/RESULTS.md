@@ -129,3 +129,30 @@ at layer level. This changes the build order:
 Gaussian inputs and embedding inputs gave similar curves, so this is
 a property of the weights, not the input distribution. Final judge
 must be end-to-end perplexity with a real forward pass.
+
+## 7. Cold base plane: measured, rejected for dense SwiGLU
+
+Mixed precision simulation (hot tiles Q4_0, cold tiles always computed
+at Q2/Q1 base plane), Coder 1.5B layer 14, embedding inputs:
+
+| scheme | bytes | rel. error |
+|---|---:|---:|
+| skip keep 70% (static) | 70% | 0.366 |
+| hot 30% + cold Q2 | 68.9% | 0.520 |
+| hot 50% + cold Q1 | 66.7% | 0.531 |
+| hot 70% + cold Q2 | 86.7% | 0.350 |
+| all Q2 | 55.6% | 0.673 |
+
+At equal bytes, naive low-precision cold tiles are WORSE than
+skipping them: gate/up quantization errors multiply through SiLU.
+MSE-optimal scale search made it worse again (clips important large
+weights). Decision: do not build the format on this scheme for dense
+models. Approximation must be judged by perplexity, and the lossless
+path (unified tiers, parallel Q4 tile kernel, MoE expert caching,
+speculative decoding) carries no quality risk.
+
+`tilegguf run` now executes real converted FFN tiles directly on Q4_0
+bytes, tiles split across threads: Coder 1.5B FFN-only 620 MiB/token.
+On the shared VM (1.5 CPU quota) this is compute-bound (~750 ms/token
+with target-cpu=native); Hamza's 8-thread machine should be several
+times faster — his synthetic bench already ran 727 vs VM 267 tok/s.

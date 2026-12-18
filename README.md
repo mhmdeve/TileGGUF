@@ -61,6 +61,7 @@ cargo build --release
 ./target/release/tilegguf bench --keep 0.3 --threads 0   # 0 = auto-tune
 ./target/release/tilegguf convert model.gguf model.ggt --tile 128
 ./target/release/tilegguf oracle model.ggt --layer 11 --embeddings model.gguf
+./target/release/tilegguf run model.ggt --tokens 20   # real FFN tile execution
 ./target/release/tilegguf gui --port 8787                # http://127.0.0.1:8787
 ./target/release/tilegguf demo
 ```

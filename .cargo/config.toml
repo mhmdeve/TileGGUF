@@ -1,0 +1,5 @@
+# Build for the machine that runs it: SIMD (AVX2/AVX-512) in the Q4
+# tile kernel is worth ~25% even before explicit intrinsics. Remove
+# this if distributing binaries to other machines.
+[build]
+rustflags = ["-C", "target-cpu=native"]

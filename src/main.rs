@@ -36,6 +36,7 @@ fn main() {
         "bench" => cmd_bench(rest),
         "convert" => cmd_convert(rest),
         "oracle" => cmd_oracle(rest),
+        "run" => cmd_run(rest),
         "gui" => {
             let port = flag(rest, "--port", 8787.0) as u16;
             if let Err(e) = gui::serve(port) {
@@ -68,7 +69,8 @@ fn print_help() {
          tilegguf bench [--hidden 1024] [--intermediate 4096] [--tile 128]\n                 \
          [--tokens 30] [--keep 0.3] [--threads 4] [--io-threads 4]\n                 \
          [--cache-mb 2] [--json]\n  tilegguf convert <model.gguf> <out.ggt> [--tile 128] [--no-sort]\n  \
-         tilegguf oracle <model.ggt> [--layer 0] [--inputs 32]\n  tilegguf gui [--port 8787]\n  tilegguf demo"
+         tilegguf oracle <model.ggt> [--layer 0] [--inputs 32] [--embeddings model.gguf]
+  tilegguf run <model.ggt> [--tokens 20] [--threads 0] [--keep 1.0]\n  tilegguf gui [--port 8787]\n  tilegguf demo"
     );
 }
 
@@ -423,7 +425,10 @@ fn cmd_convert(args: &[String]) {
 
 fn cmd_oracle(args: &[String]) {
     let Some(path) = args.first() else {
-        eprintln!("usage: tilegguf oracle <model.ggt> [--layer 0] [--inputs 32]");
+        eprintln!(
+            "usage: tilegguf oracle <model.ggt> [--layer 0] [--inputs 32] [--embeddings model.gguf]
+  tilegguf run <model.ggt> [--tokens 20] [--threads 0] [--keep 1.0]"
+        );
         std::process::exit(2);
     };
     let ggt = match converter::open_ggt(Path::new(path)) {
@@ -486,9 +491,72 @@ fn cmd_oracle(args: &[String]) {
                 );
             }
             println!("static = hottest tiles by importance order; oracle = true per-token contribution (upper bound).");
+            let mixed_inputs = &input_vectors[..input_vectors.len().min(16)];
+            match converter::mixed_precision(
+                &ggt,
+                layer,
+                mixed_inputs,
+                &[0.0, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0],
+            ) {
+                Ok(rows) => {
+                    println!("\nmixed precision (hot Q4_0 + cold base plane, always computed):");
+                    println!("  hot    cold   bytes ratio   rel. error");
+                    for r in rows {
+                        println!(
+                            "  {:>4.0}%   Q{}        {:>5.1}%       {:.4}",
+                            r.hot_fraction * 100.0,
+                            r.cold_bits,
+                            r.bytes_ratio * 100.0,
+                            r.rel_error
+                        );
+                    }
+                }
+                Err(e) => eprintln!("mixed precision failed: {e}"),
+            }
         }
         Err(e) => {
             eprintln!("oracle failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_run(args: &[String]) {
+    let Some(path) = args.first() else {
+        eprintln!("usage: tilegguf run <model.ggt> [--tokens 20] [--threads 0] [--keep 1.0]");
+        std::process::exit(2);
+    };
+    let tokens = flag(args, "--tokens", 20.0) as usize;
+    let mut threads = flag(args, "--threads", 0.0) as usize;
+    if threads == 0 {
+        threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+    }
+    let keep = flag(args, "--keep", 1.0);
+    let ggt = match converter::open_ggt(Path::new(path)) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("open failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    match converter::run_ffn(&ggt, tokens, threads, keep) {
+        Ok(r) => {
+            println!(
+                "FFN run: {} layers, {} tokens, {} threads, keep {:.0}%",
+                r.layers,
+                r.tokens,
+                r.threads,
+                r.keep_fraction * 100.0
+            );
+            println!("ms/token (FFN only) : {:.2}", r.ms_per_token);
+            println!("FFN tok/s           : {:.1}", 1000.0 / r.ms_per_token);
+            println!("bytes/token         : {}", fmt_bytes(r.bytes_per_token));
+            println!("Note: attention/embedding/LM head not included.");
+        }
+        Err(e) => {
+            eprintln!("run failed: {e}");
             std::process::exit(1);
         }
     }

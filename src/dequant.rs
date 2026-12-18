@@ -293,6 +293,23 @@ mod tests {
     }
 
     #[test]
+    fn base_plane_quantizers_roundtrip() {
+        let row: Vec<f32> = (0..64).map(|i| (i as f32 - 32.0) / 16.0).collect();
+        let q2 = simulate_base(&row, 64, 2);
+        let q1 = simulate_base(&row, 64, 1);
+        let err = |a: &[f32]| -> f32 {
+            (a.iter()
+                .zip(&row)
+                .map(|(x, y)| (x - y).powi(2))
+                .sum::<f32>()
+                / row.iter().map(|y| y * y).sum::<f32>())
+            .sqrt()
+        };
+        assert!(err(&q2) < err(&q1), "q2 {} q1 {}", err(&q2), err(&q1));
+        assert!(err(&q2) < 0.35, "q2 err {}", err(&q2));
+    }
+
+    #[test]
     fn q4_0_quantize_dequantize_close() {
         let values: Vec<f32> = (0..32).map(|i| (i as f32 - 16.0) * 0.01).collect();
         let mut block = vec![0u8; 18];
@@ -355,4 +372,105 @@ fn dequant_q5_1(data: &[u8], out: &mut [f32]) {
             out[b * 32 + j + 16] = d * ((block[8 + j] >> 4) as i32 | xh1) as f32 + m;
         }
     }
+}
+
+/// TileGGUF base-plane quantizers (cold tiles always computed cheaply
+/// instead of skipped to zero).
+/// Q2 base: per 32 weights, f16 scale + 2-bit levels {-1.5,-0.5,0.5,1.5}*d
+/// = 10 bytes/32 (vs Q4_0 18). Q1 base: f16 scale + sign bits = 6 bytes/32.
+pub fn quantize_q2_base(row: &[f32], out: &mut [u8]) {
+    debug_assert_eq!(row.len() % 32, 0);
+    for (b, chunk) in row.chunks_exact(32).enumerate() {
+        let max_abs = chunk.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let d = if max_abs > 0.0 { max_abs / 1.5 } else { 1.0 };
+        let block = &mut out[b * 10..b * 10 + 10];
+        block[0..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+        for i in 0..8 {
+            let mut byte = 0u8;
+            for j in 0..4 {
+                let v = chunk[i * 4 + j] / d;
+                let code = if v < -1.0 {
+                    0
+                } else if v < 0.0 {
+                    1
+                } else if v < 1.0 {
+                    2
+                } else {
+                    3
+                };
+                byte |= code << (j * 2);
+            }
+            block[2 + i] = byte;
+        }
+    }
+}
+
+pub fn dequant_q2_base(data: &[u8], out: &mut [f32]) {
+    for (b, block) in data.chunks_exact(10).enumerate() {
+        if b * 32 >= out.len() {
+            break;
+        }
+        let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        for i in 0..8 {
+            for j in 0..4 {
+                let code = (block[2 + i] >> (j * 2)) & 3;
+                out[b * 32 + i * 4 + j] = (code as f32 - 1.5) * d;
+            }
+        }
+    }
+}
+
+pub fn quantize_q1_base(row: &[f32], out: &mut [u8]) {
+    debug_assert_eq!(row.len() % 32, 0);
+    for (b, chunk) in row.chunks_exact(32).enumerate() {
+        let mean_abs = chunk.iter().map(|v| v.abs()).sum::<f32>() / 32.0;
+        let d = if mean_abs > 0.0 { mean_abs } else { 1.0 };
+        let block = &mut out[b * 6..b * 6 + 6];
+        block[0..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+        for i in 0..4 {
+            let mut byte = 0u8;
+            for j in 0..8 {
+                if chunk[i * 8 + j] >= 0.0 {
+                    byte |= 1 << j;
+                }
+            }
+            block[2 + i] = byte;
+        }
+    }
+}
+
+pub fn dequant_q1_base(data: &[u8], out: &mut [f32]) {
+    for (b, block) in data.chunks_exact(6).enumerate() {
+        if b * 32 >= out.len() {
+            break;
+        }
+        let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        for i in 0..4 {
+            for j in 0..8 {
+                out[b * 32 + i * 8 + j] = if (block[2 + i] >> j) & 1 == 1 { d } else { -d };
+            }
+        }
+    }
+}
+
+/// Simulate base-plane quantization of a whole matrix (quantize +
+/// dequantize rows), for mixed-precision oracle measurement.
+pub fn simulate_base(matrix: &[f32], hidden: usize, bits: u8) -> Vec<f32> {
+    let block_bytes = if bits == 2 { 10 } else { 6 };
+    let row_bytes = hidden / 32 * block_bytes;
+    let mut out = vec![0f32; matrix.len()];
+    let mut buf = vec![0u8; row_bytes];
+    for (src, dst) in matrix
+        .chunks_exact(hidden)
+        .zip(out.chunks_exact_mut(hidden))
+    {
+        if bits == 2 {
+            quantize_q2_base(src, &mut buf);
+            dequant_q2_base(&buf, dst);
+        } else {
+            quantize_q1_base(src, &mut buf);
+            dequant_q1_base(&buf, dst);
+        }
+    }
+    out
 }

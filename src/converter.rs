@@ -736,3 +736,234 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[derive(Debug, Clone)]
+pub struct MixedRow {
+    pub hot_fraction: f64,
+    pub cold_bits: u8,
+    pub bytes_ratio: f64,
+    pub rel_error: f64,
+}
+
+/// Mixed-precision base-plane measurement: hottest tiles stay Q4_0,
+/// cold tiles drop to a Q2/Q1 base plane that is always computed
+/// (instead of skipped to zero). Compare bytes_ratio/rel_error with
+/// the tile-skip table at the same bytes.
+pub fn mixed_precision(
+    ggt: &GgtFile,
+    layer: u32,
+    input_vectors: &[Vec<f32>],
+    hot_fractions: &[f64],
+) -> io::Result<Vec<MixedRow>> {
+    use crate::dequant::simulate_base;
+    let ffn = load_layer(ggt, layer)?;
+    let hidden = ggt.hidden;
+    let padded = ffn.padded_intermediate;
+    let mut rows = Vec::new();
+
+    let activations = |gate: &[f32], up: &[f32], x: &[f32]| -> Vec<f32> {
+        (0..padded)
+            .map(|i| {
+                let g: f32 = gate[i * hidden..(i + 1) * hidden]
+                    .iter()
+                    .zip(x)
+                    .map(|(w, v)| w * v)
+                    .sum();
+                let u: f32 = up[i * hidden..(i + 1) * hidden]
+                    .iter()
+                    .zip(x)
+                    .map(|(w, v)| w * v)
+                    .sum();
+                g / (1.0 + (-g).exp()) * u
+            })
+            .collect()
+    };
+
+    for bits in [2u8, 1u8] {
+        let gate_b = simulate_base(&ffn.gate, hidden, bits);
+        let up_b = simulate_base(&ffn.up, hidden, bits);
+        let down_b = simulate_base(&ffn.down, hidden, bits);
+        let block_bytes = if bits == 2 { 10.0 } else { 6.0 };
+        let mut err_sum = vec![0f64; hot_fractions.len()];
+
+        for x in input_vectors {
+            let a_exact = activations(&ffn.gate, &ffn.up, x);
+            let a_base = activations(&gate_b, &up_b, x);
+            let dense = apply_down(&ffn, &a_exact, hidden, None);
+            // Start from all-cold output, then promote neurons to exact
+            // in importance order as hot_fraction grows.
+            let mut out = vec![0f32; hidden];
+            for i in 0..padded {
+                if a_base[i] != 0.0 {
+                    for h in 0..hidden {
+                        out[h] += a_base[i] * down_b[i * hidden + h];
+                    }
+                }
+            }
+            let mut promoted = 0usize;
+            for (fi, &hot) in hot_fractions.iter().enumerate() {
+                let target = (padded as f64 * hot).round() as usize;
+                while promoted < target {
+                    let i = promoted;
+                    for h in 0..hidden {
+                        out[h] += a_exact[i] * ffn.down[i * hidden + h]
+                            - a_base[i] * down_b[i * hidden + h];
+                    }
+                    promoted += 1;
+                }
+                err_sum[fi] += rel_error(&dense, &out);
+            }
+        }
+        for (fi, &hot) in hot_fractions.iter().enumerate() {
+            rows.push(MixedRow {
+                hot_fraction: hot,
+                cold_bits: bits,
+                bytes_ratio: (hot * 18.0 + (1.0 - hot) * block_bytes) / 18.0,
+                rel_error: err_sum[fi] / input_vectors.len() as f64,
+            });
+        }
+    }
+    Ok(rows)
+}
+
+#[derive(Debug)]
+pub struct RunReport {
+    pub tokens: usize,
+    pub layers: usize,
+    pub threads: usize,
+    pub keep_fraction: f64,
+    pub ms_per_token: f64,
+    pub bytes_per_token: u64,
+}
+
+/// Real FFN execution directly on Q4_0 tile bytes (no f32 expansion —
+/// streaming dequantized weights would multiply memory traffic ~3.5x).
+/// Every layer per token, tiles split across threads. Lossless unless
+/// keep_fraction < 1 (static importance order). Attention/embedding/
+/// LM head excluded; this measures the FFN share TileGGUF controls.
+pub fn run_ffn(
+    ggt: &GgtFile,
+    tokens: usize,
+    threads: usize,
+    keep_fraction: f64,
+) -> io::Result<RunReport> {
+    let hidden = ggt.hidden;
+    // Load raw tile bytes for all layers once (page-cache resident).
+    let mut f = File::open(&ggt.path)?;
+    let mut layer_raw: Vec<Vec<u8>> = Vec::new();
+    for dir in &ggt.layers {
+        f.seek(SeekFrom::Start(dir.offset))?;
+        let mut raw = vec![0u8; dir.tiles as usize * dir.tile_bytes as usize];
+        f.read_exact(&mut raw)?;
+        layer_raw.push(raw);
+    }
+    let tiles_per_layer = ggt.layers[0].tiles as usize;
+    let keep_tiles =
+        ((tiles_per_layer as f64 * keep_fraction).round() as usize).clamp(1, tiles_per_layer);
+    let tile_bytes = ggt.layers[0].tile_bytes as u64;
+    let bytes_per_token = tile_bytes * keep_tiles as u64 * layer_raw.len() as u64;
+
+    let mut x = gaussian_inputs(hidden, 1).remove(0);
+    let started = std::time::Instant::now();
+    for _ in 0..tokens {
+        for raw in &layer_raw {
+            let out = ffn_q4_parallel(raw, &x, hidden, ggt.tile_neurons, keep_tiles, threads);
+            for h in 0..hidden {
+                x[h] += out[h];
+            }
+            let rms = (x.iter().map(|v| v * v).sum::<f32>() / hidden as f32 + 1e-6).sqrt();
+            for v in x.iter_mut() {
+                *v /= rms;
+            }
+        }
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    Ok(RunReport {
+        tokens,
+        layers: layer_raw.len(),
+        threads,
+        keep_fraction,
+        ms_per_token: elapsed * 1000.0 / tokens as f64,
+        bytes_per_token,
+    })
+}
+
+/// Q4_0 row dot product: sum over 32-blocks of d * sum((q-8) * x).
+#[inline]
+fn q4_dot(row: &[u8], x: &[f32]) -> f32 {
+    let mut acc = 0f32;
+    for (b, block) in row.chunks_exact(18).enumerate() {
+        let d = crate::dequant::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let xb = &x[b * 32..b * 32 + 32];
+        let mut sum = 0f32;
+        for j in 0..16 {
+            sum += ((block[2 + j] & 0x0f) as f32 - 8.0) * xb[j];
+            sum += ((block[2 + j] >> 4) as f32 - 8.0) * xb[j + 16];
+        }
+        acc += d * sum;
+    }
+    acc
+}
+
+fn ffn_q4_parallel(
+    raw: &[u8],
+    x: &[f32],
+    hidden: usize,
+    tile_neurons: usize,
+    keep_tiles: usize,
+    threads: usize,
+) -> Vec<f32> {
+    let row_bytes = hidden / 32 * 18;
+    let section = tile_neurons * row_bytes;
+    let tile_bytes = section * 3;
+    let threads = threads.max(1).min(keep_tiles.max(1));
+    let chunk = keep_tiles.div_ceil(threads);
+    let partials: Vec<Vec<f32>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let start_tile = t * chunk;
+                let end_tile = ((t + 1) * chunk).min(keep_tiles);
+                scope.spawn(move || {
+                    let mut out = vec![0f32; hidden];
+                    for tile in start_tile..end_tile {
+                        let base = tile * tile_bytes;
+                        for slot in 0..tile_neurons {
+                            let gate_row =
+                                &raw[base + slot * row_bytes..base + (slot + 1) * row_bytes];
+                            let up_row = &raw[base + section + slot * row_bytes
+                                ..base + section + (slot + 1) * row_bytes];
+                            let g = q4_dot(gate_row, x);
+                            let u = q4_dot(up_row, x);
+                            let a = g / (1.0 + (-g).exp()) * u;
+                            if a == 0.0 {
+                                continue;
+                            }
+                            let down_row = &raw[base + 2 * section + slot * row_bytes
+                                ..base + 2 * section + (slot + 1) * row_bytes];
+                            for (b, block) in down_row.chunks_exact(18).enumerate() {
+                                let d = crate::dequant::f16_to_f32(u16::from_le_bytes([
+                                    block[0], block[1],
+                                ]));
+                                let scale = a * d;
+                                for j in 0..16 {
+                                    out[b * 32 + j] += scale * ((block[2 + j] & 0x0f) as f32 - 8.0);
+                                    out[b * 32 + j + 16] +=
+                                        scale * ((block[2 + j] >> 4) as f32 - 8.0);
+                                }
+                            }
+                        }
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut out = vec![0f32; hidden];
+    for p in partials {
+        for h in 0..hidden {
+            out[h] += p[h];
+        }
+    }
+    out
+}
