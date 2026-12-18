@@ -399,12 +399,14 @@ fn cmd_convert(args: &[String]) {
         Path::new(dst),
         tile,
         sort,
-        if args.iter().any(|a| a == "--v3") {
-            3
+        // v3 interleaved triplets is the default (confirmed faster
+        // on VM and Hamza's Kubuntu); --v1/--v2 for experiments.
+        if args.iter().any(|a| a == "--v1") {
+            1
         } else if args.iter().any(|a| a == "--v2") {
             2
         } else {
-            1
+            3
         },
         &mut show_progress,
     ) {

@@ -999,7 +999,7 @@ pub fn run_ffn(
     if ggt.version != 2 && threads > 1 {
         // Persistent worker pool: spawning threads per layer costs
         // ~11 ms/token at 28 layers x 8 threads.
-        x = ffn_v1_pooled(
+        let _ = ffn_v1_pooled(
             &layer_raw,
             x,
             hidden,

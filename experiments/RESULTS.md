@@ -199,3 +199,10 @@ v1 154.2 vs v2 173.6 ms/token on Kubuntu).
 
 Next: make v3 default if Hamza's Kubuntu confirms, then full
 forward pass so batch reuse applies to real speculative decoding.
+
+Kubuntu confirmation (Hamza, interleaved repeat 5): v1 median
+159.6 ms/token, v3 median 138.4 ms/token (~13% faster). Batch 4 on
+Kubuntu: 138.5 ms/token, no per-token gain there (compute-bound
+down axpy dominates; batch reuse still cuts bytes/token 4x for
+SSD-streamed models). v3 is now the default convert format;
+--v1/--v2 remain for experiments.
