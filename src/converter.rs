@@ -1776,22 +1776,21 @@ pub fn ffn_tiles_single(
 ) -> Vec<f32> {
     let threads = threads.max(1).min(tiles.max(1));
     let chunk = tiles.div_ceil(threads);
-    let partials: Vec<Vec<f32>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|t| {
-                let start = t * chunk;
-                let end = ((t + 1) * chunk).min(tiles);
-                scope.spawn(move || {
-                    if start < end {
-                        ffn_q4_chunk(raw, x, hidden, tile_neurons, start, end, 1, version)
-                    } else {
-                        vec![0f32; hidden]
-                    }
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    let partials: Vec<std::sync::Mutex<Vec<f32>>> = (0..threads)
+        .map(|_| std::sync::Mutex::new(vec![0f32; hidden]))
+        .collect();
+    crate::pool::parallel(threads, &|t| {
+        let start = t * chunk;
+        let end = ((t + 1) * chunk).min(tiles);
+        if start < end {
+            *partials[t].lock().unwrap() =
+                ffn_q4_chunk(raw, x, hidden, tile_neurons, start, end, 1, version);
+        }
     });
+    let partials: Vec<Vec<f32>> = partials
+        .into_iter()
+        .map(|p| p.into_inner().unwrap())
+        .collect();
     let mut out = vec![0f32; hidden];
     for p in partials {
         for h in 0..hidden {

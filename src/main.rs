@@ -20,6 +20,7 @@ mod gguf;
 mod gui;
 mod hw;
 mod plan;
+mod pool;
 
 use bench::{run_bench, BenchConfig};
 use hw::{calibrate_ram_bandwidth, fmt_bytes, probe};

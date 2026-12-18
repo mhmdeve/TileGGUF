@@ -212,6 +212,18 @@ fn pretokenize(text: &str) -> Vec<String> {
 /// Row-major matrix quantized to Q8_0 blocks (34 bytes / 32 weights):
 /// half the bytes of f16 and int8 maddubs dots instead of scalar
 /// f16 conversion, which dominated the first engine version.
+#[derive(Clone, Copy)]
+struct SyncPtr(*mut f32);
+// SAFETY: used only with disjoint per-worker ranges.
+unsafe impl Sync for SyncPtr {}
+unsafe impl Send for SyncPtr {}
+
+impl SyncPtr {
+    fn get(&self) -> *mut f32 {
+        self.0
+    }
+}
+
 struct Mat {
     rows: usize,
     cols: usize,
@@ -266,11 +278,11 @@ impl Mat {
         out
     }
 
-    fn matvec(&self, x: &[f32], threads: usize) -> Vec<f32> {
-        // Quantize input once: u8 biased by +128 for maddubs
-        // (unsigned x signed), correction -128 * sum(wq) per block.
-        let blocks = self.cols / 32;
-        let mut xq = vec![0u8; self.cols];
+    fn quantize_input(x: &[f32]) -> (Vec<u8>, Vec<f32>) {
+        // u8 biased by +128 for maddubs (unsigned x signed),
+        // correction -128 * sum(wq) per block.
+        let blocks = x.len() / 32;
+        let mut xq = vec![0u8; x.len()];
         let mut xscales = vec![0f32; blocks];
         for b in 0..blocks {
             let chunk = &x[b * 32..(b + 1) * 32];
@@ -286,22 +298,24 @@ impl Mat {
                 xq[b * 32 + j] = (q + 128) as u8;
             }
         }
+        (xq, xscales)
+    }
+
+    fn matvec(&self, x: &[f32], threads: usize) -> Vec<f32> {
+        let blocks = self.cols / 32;
+        let (xq, xscales) = Self::quantize_input(x);
         let mut out = vec![0f32; self.rows];
         let chunk_rows = self.rows.div_ceil(threads.max(1));
-        std::thread::scope(|scope| {
-            let mut rest: &mut [f32] = &mut out;
-            let mut start = 0usize;
-            while start < self.rows {
-                let end = (start + chunk_rows).min(self.rows);
-                let (part, tail) = rest.split_at_mut(end - start);
-                rest = tail;
-                let (data, sums, xq, xscales) = (&self.data, &self.block_sums, &xq, &xscales);
-                scope.spawn(move || {
-                    for (i, row) in (start..end).enumerate() {
-                        part[i] = q8_row_dot(data, sums, row, blocks, xq, xscales);
-                    }
-                });
-                start = end;
+        let out_ptr = SyncPtr(out.as_mut_ptr());
+        crate::pool::parallel(threads, &|worker| {
+            let start = worker * chunk_rows;
+            let end = (start + chunk_rows).min(self.rows);
+            for row in start..end {
+                // SAFETY: each worker writes a disjoint row range.
+                unsafe {
+                    *out_ptr.get().add(row) =
+                        q8_row_dot(&self.data, &self.block_sums, row, blocks, &xq, &xscales);
+                }
             }
         });
         out
@@ -336,23 +350,18 @@ impl MatQ4 {
         let row_bytes = self.cols / 32 * 18;
         let mut out = vec![0f32; self.rows];
         let chunk_rows = self.rows.div_ceil(threads.max(1));
-        std::thread::scope(|scope| {
-            let mut rest: &mut [f32] = &mut out;
-            let mut start = 0usize;
-            while start < self.rows {
-                let end = (start + chunk_rows).min(self.rows);
-                let (part, tail) = rest.split_at_mut(end - start);
-                rest = tail;
-                let (data, q8x) = (&self.data, &q8x);
-                scope.spawn(move || {
-                    for (i, row) in (start..end).enumerate() {
-                        part[i] = converter::q4_dot_q8(
-                            &data[row * row_bytes..(row + 1) * row_bytes],
-                            q8x,
-                        );
-                    }
-                });
-                start = end;
+        let out_ptr = SyncPtr(out.as_mut_ptr());
+        crate::pool::parallel(threads, &|worker| {
+            let start = worker * chunk_rows;
+            let end = (start + chunk_rows).min(self.rows);
+            for row in start..end {
+                // SAFETY: each worker writes a disjoint row range.
+                unsafe {
+                    *out_ptr.get().add(row) = converter::q4_dot_q8(
+                        &self.data[row * row_bytes..(row + 1) * row_bytes],
+                        &q8x,
+                    );
+                }
             }
         });
         out
@@ -442,6 +451,123 @@ impl AttnMat {
             AttnMat::Q4(m) => m.matvec(x, threads),
             AttnMat::Q8(m) => m.matvec(x, threads),
         }
+    }
+}
+
+/// Q, K and V share one input, so run them as a single parallel
+/// dispatch over the concatenated row space instead of three
+/// scoped spawns that each re-quantize the same input. K/V are
+/// small (kv_heads * head_dim rows), so their separate spawns
+/// were mostly overhead. Same row dots, same results.
+/// TILEGGUF_FUSE_QKV=0 restores the three-dispatch path for A/B.
+fn matvec_qkv(
+    wq: &AttnMat,
+    wk: &AttnMat,
+    wv: &AttnMat,
+    x: &[f32],
+    threads: usize,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    if std::env::var("TILEGGUF_FUSE_QKV").is_ok_and(|v| v == "0") {
+        return (
+            wq.matvec(x, threads),
+            wk.matvec(x, threads),
+            wv.matvec(x, threads),
+        );
+    }
+    matvec_qkv_fused(wq, wk, wv, x, threads)
+}
+
+fn matvec_qkv_fused(
+    wq: &AttnMat,
+    wk: &AttnMat,
+    wv: &AttnMat,
+    x: &[f32],
+    threads: usize,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    match (wq, wk, wv) {
+        (AttnMat::Q4(q), AttnMat::Q4(k), AttnMat::Q4(v)) => {
+            let q8x = converter::Q8Input::quantize(x);
+            let mats = [q, k, v];
+            let total = q.rows + k.rows + v.rows;
+            let mut out = vec![0f32; total];
+            let chunk = total.div_ceil(threads.max(1));
+            std::thread::scope(|scope| {
+                let mut rest: &mut [f32] = &mut out;
+                let mut start = 0usize;
+                while start < total {
+                    let end = (start + chunk).min(total);
+                    let (part, tail) = rest.split_at_mut(end - start);
+                    rest = tail;
+                    let q8x = &q8x;
+                    scope.spawn(move || {
+                        for (i, global) in (start..end).enumerate() {
+                            // Map concatenated row to its matrix.
+                            let (mat, row) = if global < mats[0].rows {
+                                (mats[0], global)
+                            } else if global < mats[0].rows + mats[1].rows {
+                                (mats[1], global - mats[0].rows)
+                            } else {
+                                (mats[2], global - mats[0].rows - mats[1].rows)
+                            };
+                            let row_bytes = mat.cols / 32 * 18;
+                            part[i] = converter::q4_dot_q8(
+                                &mat.data[row * row_bytes..(row + 1) * row_bytes],
+                                q8x,
+                            );
+                        }
+                    });
+                    start = end;
+                }
+            });
+            let v_out = out.split_off(q.rows + k.rows);
+            let k_out = out.split_off(q.rows);
+            (out, k_out, v_out)
+        }
+        (AttnMat::Q8(q), AttnMat::Q8(k), AttnMat::Q8(v)) => {
+            let (xq, xscales) = Mat::quantize_input(x);
+            let mats = [q, k, v];
+            let total = q.rows + k.rows + v.rows;
+            let mut out = vec![0f32; total];
+            let chunk = total.div_ceil(threads.max(1));
+            std::thread::scope(|scope| {
+                let mut rest: &mut [f32] = &mut out;
+                let mut start = 0usize;
+                while start < total {
+                    let end = (start + chunk).min(total);
+                    let (part, tail) = rest.split_at_mut(end - start);
+                    rest = tail;
+                    let (xq, xscales) = (&xq, &xscales);
+                    scope.spawn(move || {
+                        for (i, global) in (start..end).enumerate() {
+                            let (mat, row) = if global < mats[0].rows {
+                                (mats[0], global)
+                            } else if global < mats[0].rows + mats[1].rows {
+                                (mats[1], global - mats[0].rows)
+                            } else {
+                                (mats[2], global - mats[0].rows - mats[1].rows)
+                            };
+                            part[i] = q8_row_dot(
+                                &mat.data,
+                                &mat.block_sums,
+                                row,
+                                mat.cols / 32,
+                                xq,
+                                xscales,
+                            );
+                        }
+                    });
+                    start = end;
+                }
+            });
+            let v_out = out.split_off(q.rows + k.rows);
+            let k_out = out.split_off(q.rows);
+            (out, k_out, v_out)
+        }
+        _ => (
+            wq.matvec(x, threads),
+            wk.matvec(x, threads),
+            wv.matvec(x, threads),
+        ),
     }
 }
 
@@ -690,9 +816,8 @@ impl Model {
             let attn_started = std::time::Instant::now();
             // Attention block.
             let h = self.rms_norm(&x, &layer.attn_norm);
-            let mut q = layer.wq.matvec(&h, self.threads);
-            let mut k = layer.wk.matvec(&h, self.threads);
-            let mut v = layer.wv.matvec(&h, self.threads);
+            let (mut q, mut k, mut v) =
+                matvec_qkv(&layer.wq, &layer.wk, &layer.wv, &h, self.threads);
             for (dst, b) in q.iter_mut().zip(&layer.bq) {
                 *dst += b;
             }
@@ -883,4 +1008,37 @@ fn sample_top_k(logits: &[f32], temperature: f32, top_k: usize) -> u32 {
         }
     }
     indexed[0].0 as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn values(rows: usize, cols: usize, seed: f32) -> Vec<f32> {
+        (0..rows * cols)
+            .map(|i| ((i as f32 * 0.37 + seed).sin()) * 0.5)
+            .collect()
+    }
+
+    #[test]
+    fn fused_qkv_matches_separate_matvecs() {
+        let cols = 64;
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.11).cos()).collect();
+        for q8 in [false, true] {
+            let make = |rows: usize, seed: f32| {
+                let vals = values(rows, cols, seed);
+                if q8 {
+                    AttnMat::Q8(Mat::from_f32(rows, cols, &vals))
+                } else {
+                    AttnMat::Q4(MatQ4::from_f32(rows, cols, &vals))
+                }
+            };
+            // Uneven rows so thread chunks cross matrix borders.
+            let (wq, wk, wv) = (make(37, 1.0), make(5, 2.0), make(19, 3.0));
+            let (q, k, v) = matvec_qkv_fused(&wq, &wk, &wv, &x, 4);
+            assert_eq!(q, wq.matvec(&x, 4));
+            assert_eq!(k, wk.matvec(&x, 4));
+            assert_eq!(v, wv.matvec(&x, 4));
+        }
+    }
 }
