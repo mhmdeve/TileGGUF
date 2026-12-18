@@ -35,10 +35,20 @@ Working now, in Rust with zero dependencies:
   IO accounting, parallel IO threads, thread auto-tuning, and
   cache-thrash warnings.
 - Localhost browser GUI with live probe, planner sliders, and the
-  benchmark.
+  benchmark. Planner auto-fills from available RAM / free VRAM and
+  refreshes live; CPU name/cores and AMD/Intel/NVIDIA GPUs are probed
+  automatically (manual slider override always available).
+- Real GGUF -> .ggt FFN tile converter (dequantizes F32/F16/BF16/
+  Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K, importance-ordered tiles,
+  requant error report) plus an oracle runner measuring tile-skip
+  error on real weights with embedding-derived inputs.
 
-Not yet: real-model conversion, screening predictor, GPU kernel,
-perplexity validation. See `DESIGN.md` and `experiments/RESULTS.md`.
+Not yet: screening predictor, GPU kernel, full forward pass /
+perplexity validation. Real-model oracle results show aggressive
+tile skipping is not free on dense SwiGLU models — see
+`experiments/RESULTS.md` section 6 for the revised build order
+(low-precision cold base plane, moderate skipping, MoE fit).
+See `DESIGN.md`.
 
 ## Run
 
@@ -49,6 +59,8 @@ cargo build --release
 ./target/release/tilegguf inspect model.gguf
 ./target/release/tilegguf plan --model-gb 4.9 --vram-gb 8 --ram-gb 16
 ./target/release/tilegguf bench --keep 0.3 --threads 0   # 0 = auto-tune
+./target/release/tilegguf convert model.gguf model.ggt --tile 128
+./target/release/tilegguf oracle model.ggt --layer 11 --embeddings model.gguf
 ./target/release/tilegguf gui --port 8787                # http://127.0.0.1:8787
 ./target/release/tilegguf demo
 ```

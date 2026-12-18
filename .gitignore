@@ -1,2 +1,5 @@
 /target
 *.bin
+/models/
+*.gguf
+*.ggt

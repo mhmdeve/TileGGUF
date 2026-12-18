@@ -15,6 +15,8 @@ pub struct Gpu {
 
 #[derive(Debug, Clone)]
 pub struct Hardware {
+    pub cpu_name: String,
+    pub cpu_physical_cores: usize,
     pub cpu_threads: usize,
     pub simd: Vec<String>,
     pub ram_total: u64,
@@ -28,7 +30,10 @@ pub fn probe() -> Hardware {
         .map(|n| n.get())
         .unwrap_or(1);
     let (ram_total, ram_available) = probe_ram();
+    let (cpu_name, cpu_physical_cores) = probe_cpu();
     Hardware {
+        cpu_name,
+        cpu_physical_cores,
         cpu_threads,
         simd: probe_simd(),
         ram_total,
@@ -143,6 +148,7 @@ fn probe_gpus() -> Vec<Gpu> {
             }
         }
     }
+    probe_gpus_sysfs(&mut gpus);
     gpus
 }
 
@@ -206,5 +212,104 @@ pub fn fmt_bytes(n: u64) -> String {
         format!("{n} B")
     } else {
         format!("{v:.2} {}", UNITS[u])
+    }
+}
+
+fn probe_cpu() -> (String, usize) {
+    // Linux /proc/cpuinfo: model name + physical cores per socket.
+    if let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") {
+        let mut name = String::new();
+        let mut cores_per_socket = 0usize;
+        let mut sockets = std::collections::HashSet::new();
+        for line in text.lines() {
+            if name.is_empty() {
+                if let Some(rest) = line.strip_prefix("model name") {
+                    if let Some((_, v)) = rest.split_once(':') {
+                        name = v.trim().to_string();
+                    }
+                }
+            }
+            if let Some(rest) = line.strip_prefix("cpu cores") {
+                if let Some((_, v)) = rest.split_once(':') {
+                    cores_per_socket = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if let Some(rest) = line.strip_prefix("physical id") {
+                if let Some((_, v)) = rest.split_once(':') {
+                    sockets.insert(v.trim().to_string());
+                }
+            }
+        }
+        let physical = cores_per_socket * sockets.len().max(1);
+        return (
+            if name.is_empty() {
+                "unknown CPU".into()
+            } else {
+                name
+            },
+            physical,
+        );
+    }
+    ("unknown CPU".into(), 0)
+}
+
+/// GPUs beyond NVIDIA: AMD/Intel via DRM sysfs (VRAM totals where the
+/// driver exposes them), plus lspci names so an integrated GPU is at
+/// least reported instead of "none detected".
+fn probe_gpus_sysfs(existing: &mut Vec<Gpu>) {
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("card") || name.contains('-') {
+                continue;
+            }
+            let device = entry.path().join("device");
+            let vendor = std::fs::read_to_string(device.join("vendor"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let vendor_name = match vendor.as_str() {
+                "0x1002" => "AMD GPU",
+                "0x8086" => "Intel GPU",
+                "0x10de" => "NVIDIA GPU",
+                _ => continue,
+            };
+            if existing.iter().any(|g| g.name.contains(vendor_name)) {
+                continue;
+            }
+            let read_u64 = |file: &str| -> u64 {
+                std::fs::read_to_string(device.join(file))
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0)
+            };
+            let vram_total = read_u64("mem_info_vram_total");
+            let vram_used = read_u64("mem_info_vram_used");
+            existing.push(Gpu {
+                name: format!("{vendor_name} ({name})"),
+                vram_total,
+                vram_free: vram_total.saturating_sub(vram_used),
+            });
+        }
+    }
+    if existing.is_empty() {
+        if let Ok(out) = Command::new("lspci").output() {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    if line.contains("VGA compatible controller")
+                        || line.contains("3D controller")
+                        || line.contains("Display controller")
+                    {
+                        if let Some((_, desc)) = line.split_once(": ") {
+                            existing.push(Gpu {
+                                name: desc.trim().to_string(),
+                                vram_total: 0,
+                                vram_free: 0,
+                            });
+                        }
+                    }
+                }
+            }
+        }
     }
 }

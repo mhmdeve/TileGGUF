@@ -1,0 +1,732 @@
+//! Real GGUF -> TileGGUF (.ggt) converter + oracle measurement.
+//!
+//! v1 converts the FFN tensors of every layer (gate/up/down) into
+//! neuron tiles: dequantize -> order neurons by static importance
+//! (down-column norm x gate/up row norms, hottest first) -> requantize
+//! to uniform Q4_0 tiles (gate|up|down contiguous per tile).
+//! Non-FFN tensors stay in the source GGUF for now (sidecar format);
+//! the manifest records exactly what was converted and the requant
+//! error paid for the uniform tile format.
+//!
+//! The oracle runner then measures, on real weights, the question the
+//! whole project depends on: how much FFN error does skipping cold
+//! tiles cost, with static hot selection vs oracle (true-activation)
+//! selection?
+
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
+use crate::dequant::{dequantize, quantize_q4_0};
+use crate::gguf::{self, TensorInfo};
+
+#[derive(Debug, Clone)]
+pub struct LayerDir {
+    pub layer: u32,
+    pub tiles: u32,
+    pub offset: u64,
+    pub tile_bytes: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct GgtFile {
+    pub hidden: usize,
+    pub intermediate: usize,
+    pub tile_neurons: usize,
+    pub manifest: String,
+    pub layers: Vec<LayerDir>,
+    pub path: std::path::PathBuf,
+}
+
+#[derive(Debug)]
+pub struct ConvertReport {
+    pub layers: usize,
+    pub hidden: usize,
+    pub intermediate: usize,
+    pub tiles_per_layer: usize,
+    pub source_ffn_bytes: u64,
+    pub ggt_bytes: u64,
+    pub requant_rel_error: f64,
+    pub sorted_by_importance: bool,
+}
+
+fn invalid(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+fn read_tensor(path: &Path, data_start: u64, t: &TensorInfo) -> io::Result<Vec<u8>> {
+    let bytes = t
+        .bytes()
+        .ok_or_else(|| invalid(format!("unknown size for tensor {}", t.name)))?;
+    let mut f = File::open(path)?;
+    f.seek(SeekFrom::Start(data_start + t.offset))?;
+    let mut buf = vec![0u8; bytes as usize];
+    f.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// Read gate/up/down in parallel (separate file handles, IO threads) —
+/// serial reads waste the SSD queue depth.
+fn read_ffn_parallel(
+    path: &Path,
+    data_start: u64,
+    gate: &TensorInfo,
+    up: &TensorInfo,
+    down: &TensorInfo,
+) -> io::Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    std::thread::scope(|scope| {
+        let g = scope.spawn(|| read_tensor(path, data_start, gate));
+        let u = scope.spawn(|| read_tensor(path, data_start, up));
+        let d = scope.spawn(|| read_tensor(path, data_start, down));
+        Ok((g.join().unwrap()?, u.join().unwrap()?, d.join().unwrap()?))
+    })
+}
+
+pub fn convert(
+    gguf_path: &Path,
+    out_path: &Path,
+    tile_neurons: usize,
+    sort_importance: bool,
+) -> io::Result<ConvertReport> {
+    let g = gguf::parse(gguf_path)?;
+    // Discover FFN layers.
+    let mut layer_ids: Vec<u32> = Vec::new();
+    for t in &g.tensors {
+        if let Some(rest) = t.name.strip_prefix("blk.") {
+            if let Some((id, _)) = rest.split_once('.') {
+                if let Ok(id) = id.parse::<u32>() {
+                    if t.name.ends_with("ffn_gate.weight") && !layer_ids.contains(&id) {
+                        layer_ids.push(id);
+                    }
+                }
+            }
+        }
+    }
+    layer_ids.sort_unstable();
+    if layer_ids.is_empty() {
+        return Err(invalid("no blk.*.ffn_gate.weight tensors found".into()));
+    }
+    let find = |name: &str| -> io::Result<&TensorInfo> {
+        g.tensors
+            .iter()
+            .find(|t| t.name == name)
+            .ok_or_else(|| invalid(format!("missing tensor {name}")))
+    };
+
+    let first_gate = find(&format!("blk.{}.ffn_gate.weight", layer_ids[0]))?;
+    if first_gate.dims.len() != 2 {
+        return Err(invalid("ffn_gate is not 2D".into()));
+    }
+    let hidden = first_gate.dims[0] as usize;
+    let intermediate = first_gate.dims[1] as usize;
+    if hidden % 32 != 0 {
+        return Err(invalid(format!(
+            "hidden {hidden} not multiple of 32 (Q4_0 tile rows)"
+        )));
+    }
+    let tiles_per_layer = intermediate.div_ceil(tile_neurons);
+    let padded_intermediate = tiles_per_layer * tile_neurons;
+    let row_bytes = hidden / 32 * 18;
+    let tile_bytes = tile_neurons * row_bytes * 3;
+
+    let mut layer_blobs: Vec<Vec<u8>> = Vec::new();
+    let mut source_ffn_bytes = 0u64;
+    let mut err_num = 0f64;
+    let mut err_den = 0f64;
+    let mut layer_meta: Vec<String> = Vec::new();
+
+    for &layer in &layer_ids {
+        let gate_t = find(&format!("blk.{layer}.ffn_gate.weight"))?;
+        let up_t = find(&format!("blk.{layer}.ffn_up.weight"))?;
+        let down_t = find(&format!("blk.{layer}.ffn_down.weight"))?;
+        if gate_t.dims != [hidden as u64, intermediate as u64]
+            || up_t.dims != gate_t.dims
+            || down_t.dims != [intermediate as u64, hidden as u64]
+        {
+            return Err(invalid(format!(
+                "layer {layer} FFN shapes inconsistent: gate {:?} up {:?} down {:?}",
+                gate_t.dims, up_t.dims, down_t.dims
+            )));
+        }
+        source_ffn_bytes +=
+            gate_t.bytes().unwrap_or(0) + up_t.bytes().unwrap_or(0) + down_t.bytes().unwrap_or(0);
+
+        let (gate_raw, up_raw, down_raw) =
+            read_ffn_parallel(gguf_path, g.data_start, gate_t, up_t, down_t)?;
+        let elems = hidden * intermediate;
+        let gate = dequantize(gate_t.ggml_type, &gate_raw, elems).ok_or_else(|| {
+            invalid(format!(
+                "unsupported gate type {} ({})",
+                gate_t.ggml_type,
+                gate_t.type_name()
+            ))
+        })?;
+        let up = dequantize(up_t.ggml_type, &up_raw, elems).ok_or_else(|| {
+            invalid(format!(
+                "unsupported up type {} ({})",
+                up_t.ggml_type,
+                up_t.type_name()
+            ))
+        })?;
+        // down is [intermediate, hidden] in ggml dims: row = output,
+        // contiguous over intermediate. Neuron i column is strided.
+        let down = dequantize(down_t.ggml_type, &down_raw, elems).ok_or_else(|| {
+            invalid(format!(
+                "unsupported down type {} ({})",
+                down_t.ggml_type,
+                down_t.type_name()
+            ))
+        })?;
+
+        // Static importance per neuron.
+        let mut order: Vec<usize> = (0..intermediate).collect();
+        if sort_importance {
+            let mut importance = vec![0f32; intermediate];
+            for i in 0..intermediate {
+                let gate_norm: f32 = gate[i * hidden..(i + 1) * hidden]
+                    .iter()
+                    .map(|v| v * v)
+                    .sum::<f32>()
+                    .sqrt();
+                let up_norm: f32 = up[i * hidden..(i + 1) * hidden]
+                    .iter()
+                    .map(|v| v * v)
+                    .sum::<f32>()
+                    .sqrt();
+                let mut down_sq = 0f32;
+                for h in 0..hidden {
+                    let v = down[h * intermediate + i];
+                    down_sq += v * v;
+                }
+                importance[i] = down_sq.sqrt() * (gate_norm + up_norm) * 0.5;
+            }
+            order.sort_by(|&a, &b| {
+                importance[b]
+                    .partial_cmp(&importance[a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+
+        // Build tiles: gate rows, up rows, down columns (transposed),
+        // all neuron-major, requantized Q4_0.
+        let mut blob = vec![0u8; tiles_per_layer * tile_bytes];
+        let mut values = vec![0f32; hidden];
+        for (pos, &neuron) in order.iter().enumerate() {
+            let tile = pos / tile_neurons;
+            let slot = pos % tile_neurons;
+            let tile_base = tile * tile_bytes;
+            // gate + up sections
+            for (section, matrix) in [(0usize, &gate), (1usize, &up)] {
+                let row = &matrix[neuron * hidden..(neuron + 1) * hidden];
+                let start = tile_base + section * tile_neurons * row_bytes + slot * row_bytes;
+                requant_row(
+                    row,
+                    &mut blob[start..start + row_bytes],
+                    &mut err_num,
+                    &mut err_den,
+                );
+            }
+            // down section: gather column
+            for h in 0..hidden {
+                values[h] = down[h * intermediate + neuron];
+            }
+            let start = tile_base + 2 * tile_neurons * row_bytes + slot * row_bytes;
+            requant_row(
+                &values,
+                &mut blob[start..start + row_bytes],
+                &mut err_num,
+                &mut err_den,
+            );
+        }
+        let _ = padded_intermediate;
+        layer_meta.push(format!(
+            "{{\"layer\":{layer},\"gate\":\"{}\",\"up\":\"{}\",\"down\":\"{}\"}}",
+            gate_t.type_name(),
+            up_t.type_name(),
+            down_t.type_name()
+        ));
+        layer_blobs.push(blob);
+    }
+
+    let manifest = format!(
+        "{{\"format\":\"tilegguf\",\"version\":1,\"source_name\":\"{}\",\"architecture\":\"{}\",\"hidden\":{hidden},\"intermediate\":{intermediate},\"tile_neurons\":{tile_neurons},\"sorted_by_importance\":{sort_importance},\"tile_quant\":\"Q4_0\",\"layers\":[{}]}}",
+        g.meta("general.name").unwrap_or("").replace('"', "'"),
+        g.meta("general.architecture").unwrap_or(""),
+        layer_meta.join(",")
+    );
+
+    // Header + manifest + directory + tile data.
+    let header_len = 4 + 4 * 6 + manifest.len(); // magic + 5 fields + manifest_len
+    let dir_len = layer_ids.len() * (4 + 4 + 8 + 4 + 4);
+    let data_offset = (header_len + dir_len) as u64;
+    let mut out = File::create(out_path)?;
+    out.write_all(b"TGGT")?;
+    for v in [
+        1u32,
+        hidden as u32,
+        intermediate as u32,
+        tile_neurons as u32,
+        layer_ids.len() as u32,
+    ] {
+        out.write_all(&v.to_le_bytes())?;
+    }
+    out.write_all(&(manifest.len() as u32).to_le_bytes())?;
+    out.write_all(manifest.as_bytes())?;
+    for (i, &layer) in layer_ids.iter().enumerate() {
+        out.write_all(&layer.to_le_bytes())?;
+        out.write_all(&(tiles_per_layer as u32).to_le_bytes())?;
+        out.write_all(&(data_offset + (i * tiles_per_layer * tile_bytes) as u64).to_le_bytes())?;
+        out.write_all(&(tile_bytes as u32).to_le_bytes())?;
+        out.write_all(&0u32.to_le_bytes())?;
+    }
+    for blob in &layer_blobs {
+        out.write_all(blob)?;
+    }
+    let ggt_bytes = out.metadata()?.len();
+
+    Ok(ConvertReport {
+        layers: layer_ids.len(),
+        hidden,
+        intermediate,
+        tiles_per_layer,
+        source_ffn_bytes,
+        ggt_bytes,
+        requant_rel_error: if err_den > 0.0 {
+            (err_num / err_den).sqrt()
+        } else {
+            0.0
+        },
+        sorted_by_importance: sort_importance,
+    })
+}
+
+fn requant_row(row: &[f32], out: &mut [u8], err_num: &mut f64, err_den: &mut f64) {
+    for (b, chunk) in row.chunks_exact(32).enumerate() {
+        quantize_q4_0(chunk, &mut out[b * 18..b * 18 + 18]);
+    }
+    // Measure requant error against the original dequantized row.
+    let back = dequantize(2, out, row.len()).unwrap_or_default();
+    for (a, b) in row.iter().zip(&back) {
+        *err_num += (*a as f64 - *b as f64).powi(2);
+        *err_den += (*a as f64).powi(2);
+    }
+}
+
+pub fn open_ggt(path: &Path) -> io::Result<GgtFile> {
+    let mut f = File::open(path)?;
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic)?;
+    if &magic != b"TGGT" {
+        return Err(invalid("not a .ggt file (bad magic)".into()));
+    }
+    let read_u32 = |f: &mut File| -> io::Result<u32> {
+        let mut b = [0u8; 4];
+        f.read_exact(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    };
+    let version = read_u32(&mut f)?;
+    if version != 1 {
+        return Err(invalid(format!("unsupported .ggt version {version}")));
+    }
+    let hidden = read_u32(&mut f)? as usize;
+    let intermediate = read_u32(&mut f)? as usize;
+    let tile_neurons = read_u32(&mut f)? as usize;
+    let layer_count = read_u32(&mut f)? as usize;
+    let manifest_len = read_u32(&mut f)? as usize;
+    let mut manifest_raw = vec![0u8; manifest_len];
+    f.read_exact(&mut manifest_raw)?;
+    let manifest = String::from_utf8_lossy(&manifest_raw).into_owned();
+    let mut layers = Vec::with_capacity(layer_count);
+    for _ in 0..layer_count {
+        let layer = read_u32(&mut f)?;
+        let tiles = read_u32(&mut f)?;
+        let mut b = [0u8; 8];
+        f.read_exact(&mut b)?;
+        let offset = u64::from_le_bytes(b);
+        let tile_bytes = read_u32(&mut f)?;
+        let _reserved = read_u32(&mut f)?;
+        layers.push(LayerDir {
+            layer,
+            tiles,
+            offset,
+            tile_bytes,
+        });
+    }
+    Ok(GgtFile {
+        hidden,
+        intermediate,
+        tile_neurons,
+        manifest,
+        layers,
+        path: path.to_path_buf(),
+    })
+}
+
+/// Dequantized FFN of one layer, neuron-major (tile order).
+pub struct LayerFfn {
+    pub gate: Vec<f32>, // [padded_intermediate][hidden]
+    pub up: Vec<f32>,
+    pub down: Vec<f32>, // [padded_intermediate][hidden]
+    pub padded_intermediate: usize,
+}
+
+pub fn load_layer(ggt: &GgtFile, layer: u32) -> io::Result<LayerFfn> {
+    let dir = ggt
+        .layers
+        .iter()
+        .find(|l| l.layer == layer)
+        .ok_or_else(|| invalid(format!("layer {layer} not in .ggt")))?;
+    let mut f = File::open(&ggt.path)?;
+    f.seek(SeekFrom::Start(dir.offset))?;
+    let mut raw = vec![0u8; dir.tiles as usize * dir.tile_bytes as usize];
+    f.read_exact(&mut raw)?;
+
+    let padded = dir.tiles as usize * ggt.tile_neurons;
+    let row_bytes = ggt.hidden / 32 * 18;
+    let section = ggt.tile_neurons * row_bytes;
+    let mut matrices = [
+        vec![0f32; padded * ggt.hidden],
+        vec![0f32; padded * ggt.hidden],
+        vec![0f32; padded * ggt.hidden],
+    ];
+    for t in 0..dir.tiles as usize {
+        for section_idx in 0..3 {
+            for slot in 0..ggt.tile_neurons {
+                let start = t * dir.tile_bytes as usize + section_idx * section + slot * row_bytes;
+                let row =
+                    dequantize(2, &raw[start..start + row_bytes], ggt.hidden).unwrap_or_default();
+                let neuron = t * ggt.tile_neurons + slot;
+                matrices[section_idx][neuron * ggt.hidden..(neuron + 1) * ggt.hidden]
+                    .copy_from_slice(&row);
+            }
+        }
+    }
+    let [gate, up, down] = matrices;
+    Ok(LayerFfn {
+        gate,
+        up,
+        down,
+        padded_intermediate: padded,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct OracleRow {
+    pub keep_fraction: f64,
+    pub static_rel_error: f64,
+    pub oracle_rel_error: f64,
+    pub bytes_ratio: f64,
+}
+
+#[derive(Debug)]
+pub struct OracleReport {
+    pub layer: u32,
+    pub inputs: usize,
+    pub rows: Vec<OracleRow>,
+    /// Mean fraction of neurons whose |activation| is below 1% of the
+    /// mean |activation| — a sparsity indicator on real weights.
+    pub near_zero_fraction: f64,
+}
+
+pub fn gaussian_inputs(hidden: usize, count: usize) -> Vec<Vec<f32>> {
+    let mut state = 0x2545f4914f6cdd1du64;
+    let mut next_normal = move || {
+        let mut sum = 0f32;
+        for _ in 0..6 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            sum += (state >> 40) as f32 / (1u64 << 24) as f32;
+        }
+        sum - 3.0
+    };
+    (0..count)
+        .map(|_| (0..hidden).map(|_| next_normal()).collect())
+        .collect()
+}
+
+/// Realistic FFN inputs from the model's own token embeddings, passed
+/// through the layer's RMSNorm (ffn_norm) exactly as the network does.
+/// Gaussian inputs activate every neuron uniformly and hide the true
+/// sparsity structure; embedding inputs lie on the model's manifold.
+pub fn embedding_inputs(
+    gguf_path: &Path,
+    layer: u32,
+    count: usize,
+    hidden: usize,
+) -> io::Result<Vec<Vec<f32>>> {
+    let g = gguf::parse(gguf_path)?;
+    let embd = g
+        .tensors
+        .iter()
+        .find(|t| t.name == "token_embd.weight")
+        .ok_or_else(|| invalid("no token_embd.weight".into()))?;
+    if embd.dims.len() != 2 || embd.dims[0] as usize != hidden {
+        return Err(invalid(format!(
+            "token_embd dims {:?} do not match hidden {hidden}",
+            embd.dims
+        )));
+    }
+    let vocab = embd.dims[1] as usize;
+    let total_bytes = embd
+        .bytes()
+        .ok_or_else(|| invalid("embd size unknown".into()))?;
+    let row_bytes = (total_bytes as usize) / vocab;
+    let norm_name = format!("blk.{layer}.ffn_norm.weight");
+    let norm_t = g
+        .tensors
+        .iter()
+        .find(|t| t.name == norm_name)
+        .ok_or_else(|| invalid(format!("missing {norm_name}")))?;
+    let norm_raw = read_tensor(gguf_path, g.data_start, norm_t)?;
+    let norm_w = dequantize(norm_t.ggml_type, &norm_raw, hidden)
+        .ok_or_else(|| invalid("unsupported ffn_norm type".into()))?;
+
+    let mut f = File::open(gguf_path)?;
+    let mut inputs = Vec::with_capacity(count);
+    for i in 0..count {
+        let row = (i * 7919 + 104729) % vocab;
+        f.seek(SeekFrom::Start(
+            g.data_start + embd.offset + (row * row_bytes) as u64,
+        ))?;
+        let mut raw = vec![0u8; row_bytes];
+        f.read_exact(&mut raw)?;
+        let x = dequantize(embd.ggml_type, &raw, hidden)
+            .ok_or_else(|| invalid(format!("unsupported embedding type {}", embd.type_name())))?;
+        let rms = (x.iter().map(|v| v * v).sum::<f32>() / hidden as f32 + 1e-6).sqrt();
+        inputs.push(x.iter().zip(&norm_w).map(|(v, w)| v / rms * w).collect());
+    }
+    Ok(inputs)
+}
+
+/// Measure tile-skip error on real FFN weights. Static = hottest
+/// tiles by converted order; oracle = tiles ranked by true per-token
+/// contribution |a_i| * ||down_i||.
+pub fn oracle(
+    ggt: &GgtFile,
+    layer: u32,
+    input_vectors: &[Vec<f32>],
+    keeps: &[f64],
+) -> io::Result<OracleReport> {
+    let inputs = input_vectors.len();
+    let ffn = load_layer(ggt, layer)?;
+    let hidden = ggt.hidden;
+    let padded = ffn.padded_intermediate;
+    let tiles = padded / ggt.tile_neurons;
+
+    let down_norms: Vec<f32> = (0..padded)
+        .map(|i| {
+            ffn.down[i * hidden..(i + 1) * hidden]
+                .iter()
+                .map(|v| v * v)
+                .sum::<f32>()
+                .sqrt()
+        })
+        .collect();
+
+    let mut static_err = vec![0f64; keeps.len()];
+    let mut oracle_err = vec![0f64; keeps.len()];
+    let mut near_zero_total = 0f64;
+
+    for x in input_vectors {
+        // Activations for every neuron.
+        let mut a = vec![0f32; padded];
+        for i in 0..padded {
+            let g: f32 = ffn.gate[i * hidden..(i + 1) * hidden]
+                .iter()
+                .zip(x)
+                .map(|(w, v)| w * v)
+                .sum();
+            let u: f32 = ffn.up[i * hidden..(i + 1) * hidden]
+                .iter()
+                .zip(x)
+                .map(|(w, v)| w * v)
+                .sum();
+            a[i] = g / (1.0 + (-g).exp()) * u;
+        }
+        let mean_abs = a.iter().map(|v| v.abs()).sum::<f32>() / padded as f32;
+        near_zero_total +=
+            a.iter().filter(|v| v.abs() < 0.01 * mean_abs).count() as f64 / padded as f64;
+
+        let dense = apply_down(&ffn, &a, hidden, None);
+        // Oracle tile scores.
+        let mut tile_scores: Vec<(usize, f32)> = (0..tiles)
+            .map(|t| {
+                let score: f32 = (0..ggt.tile_neurons)
+                    .map(|s| {
+                        let i = t * ggt.tile_neurons + s;
+                        a[i].abs() * down_norms[i]
+                    })
+                    .sum();
+                (t, score)
+            })
+            .collect();
+        tile_scores.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        for (ki, &keep) in keeps.iter().enumerate() {
+            let keep_tiles = ((tiles as f64 * keep).round() as usize).clamp(1, tiles);
+            let static_set: Vec<bool> = (0..tiles).map(|t| t < keep_tiles).collect();
+            let mut oracle_set = vec![false; tiles];
+            for &(t, _) in tile_scores.iter().take(keep_tiles) {
+                oracle_set[t] = true;
+            }
+            static_err[ki] += rel_error(
+                &apply_down(&ffn, &a, hidden, Some((&static_set, ggt.tile_neurons))),
+                &dense,
+            );
+            oracle_err[ki] += rel_error(
+                &apply_down(&ffn, &a, hidden, Some((&oracle_set, ggt.tile_neurons))),
+                &dense,
+            );
+        }
+    }
+
+    Ok(OracleReport {
+        layer,
+        inputs,
+        rows: keeps
+            .iter()
+            .enumerate()
+            .map(|(i, &keep)| OracleRow {
+                keep_fraction: keep,
+                static_rel_error: static_err[i] / inputs as f64,
+                oracle_rel_error: oracle_err[i] / inputs as f64,
+                bytes_ratio: keep,
+            })
+            .collect(),
+        near_zero_fraction: near_zero_total / inputs as f64,
+    })
+}
+
+fn apply_down(
+    ffn: &LayerFfn,
+    a: &[f32],
+    hidden: usize,
+    tile_set: Option<(&[bool], usize)>,
+) -> Vec<f32> {
+    let mut out = vec![0f32; hidden];
+    for (i, &act) in a.iter().enumerate() {
+        if act == 0.0 {
+            continue;
+        }
+        if let Some((set, tile_neurons)) = tile_set {
+            if !set[i / tile_neurons] {
+                continue;
+            }
+        }
+        let row = &ffn.down[i * hidden..(i + 1) * hidden];
+        for h in 0..hidden {
+            out[h] += act * row[h];
+        }
+    }
+    out
+}
+
+fn rel_error(a: &[f32], b: &[f32]) -> f64 {
+    let diff: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| (*x as f64 - *y as f64).powi(2))
+        .sum();
+    let norm: f64 = b.iter().map(|y| (*y as f64).powi(2)).sum();
+    if norm == 0.0 {
+        0.0
+    } else {
+        (diff / norm).sqrt()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a tiny synthetic GGUF with one F32 FFN layer.
+    fn synthetic_gguf(path: &Path) {
+        let hidden = 64usize;
+        let intermediate = 128usize;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"GGUF");
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&3u64.to_le_bytes()); // tensors
+        b.extend_from_slice(&1u64.to_le_bytes()); // kv
+        let key = b"general.architecture";
+        b.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        b.extend_from_slice(key);
+        b.extend_from_slice(&8u32.to_le_bytes());
+        b.extend_from_slice(&5u64.to_le_bytes());
+        b.extend_from_slice(b"llama");
+        let tensors = [
+            (
+                "blk.0.ffn_gate.weight",
+                [hidden as u64, intermediate as u64],
+            ),
+            ("blk.0.ffn_up.weight", [hidden as u64, intermediate as u64]),
+            (
+                "blk.0.ffn_down.weight",
+                [intermediate as u64, hidden as u64],
+            ),
+        ];
+        let tensor_bytes = (hidden * intermediate * 4) as u64;
+        for (i, (name, dims)) in tensors.iter().enumerate() {
+            b.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            b.extend_from_slice(name.as_bytes());
+            b.extend_from_slice(&2u32.to_le_bytes());
+            b.extend_from_slice(&dims[0].to_le_bytes());
+            b.extend_from_slice(&dims[1].to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes()); // F32
+            b.extend_from_slice(&(i as u64 * tensor_bytes).to_le_bytes());
+        }
+        while b.len() % 32 != 0 {
+            b.push(0);
+        }
+        // Deterministic pseudo-random weights, importance decaying by neuron.
+        let mut state = 42u64;
+        let mut rand = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+        };
+        for t in 0..3 {
+            for idx in 0..hidden * intermediate {
+                let neuron = if t < 2 {
+                    idx / hidden
+                } else {
+                    idx % intermediate
+                };
+                let scale = 0.1 / (1.0 + neuron as f32 * 0.05);
+                b.extend_from_slice(&(rand() * scale).to_le_bytes());
+            }
+        }
+        std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn convert_and_oracle_synthetic() {
+        let dir = std::env::temp_dir().join(format!("tilegguf-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gguf_path = dir.join("tiny.gguf");
+        let ggt_path = dir.join("tiny.ggt");
+        synthetic_gguf(&gguf_path);
+        let report = convert(&gguf_path, &ggt_path, 64, true).unwrap();
+        assert_eq!(report.layers, 1);
+        assert_eq!(report.hidden, 64);
+        assert_eq!(report.intermediate, 128);
+        assert_eq!(report.tiles_per_layer, 2);
+        assert!(report.requant_rel_error < 0.2);
+
+        let ggt = open_ggt(&ggt_path).unwrap();
+        assert_eq!(ggt.layers.len(), 1);
+        let oracle = oracle(&ggt, 0, &gaussian_inputs(64, 8), &[0.5, 1.0]).unwrap();
+        // Keeping everything must be exact against the converted tiles.
+        assert!(
+            oracle.rows[1].static_rel_error < 1e-6,
+            "static keep-all err {}",
+            oracle.rows[1].static_rel_error
+        );
+        assert!(oracle.rows[1].oracle_rel_error < 1e-6);
+        // Oracle selection never worse than static at same keep.
+        assert!(oracle.rows[0].oracle_rel_error <= oracle.rows[0].static_rel_error + 1e-9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

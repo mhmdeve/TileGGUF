@@ -95,3 +95,37 @@ to the hot core first, and the benchmark now warns on thrash
    then real-GGUF conversion + perplexity measurement. GPU kernel and
    CPU/GPU tile split need Hamza's GPU machine to validate — the
    planner already computes the unified split.
+
+## 6. Real model: converter + oracle (Qwen2.5-0.5B-Instruct Q4_K_M)
+
+Converter validated on a real GGUF: 24 layers, hidden 896,
+intermediate 4864, gate/up Q5_0, down Q6_K. FFN source 206.12 MiB ->
+.ggt tiles 168.33 MiB, requantization (to uniform Q4_0) rel. error
+0.1007. Conversion took ~7 s on the VM. Note FFN is only 44.5% of
+this small model (embedding + LM head dominate at 151936 vocab), so
+FFN tile gains cap out lower on small-vocab-heavy models.
+
+Oracle tile-skip error on real weights (64 embedding+ffn_norm inputs,
+layer 11, tile 128): keep 30% -> static 0.720 / oracle 0.684;
+keep 50% -> 0.566 / 0.527; keep 70% -> 0.415 / 0.360. Near-zero
+activations only ~2.7%. Smaller tiles help oracle selection
+(tile 32, keep 50%: oracle 0.442 vs 0.527 at tile 128).
+
+**Conclusion: aggressive tile skipping is NOT free on dense SwiGLU
+models.** Unlike the synthetic power-law FFN, real contributions are
+spread across neurons; skipping 50-70% destroys FFN output accuracy
+at layer level. This changes the build order:
+
+1. Cold tiles should drop to a low-precision base plane (Q2/Q1)
+   that is always computed, instead of being skipped to zero;
+   residual refinement only for selected tiles.
+2. Moderate skipping (keep 70-90%) + screening predictor, judged by
+   perplexity, not layer error alone (residual stream absorbs some).
+3. MoE models are the natural fit for aggressive skipping: experts
+   are already sparse by routing.
+4. Unified tiers, parallel reads, thread auto-tuning and speculative
+   decoding remain safe wins regardless of sparsity.
+
+Gaussian inputs and embedding inputs gave similar curves, so this is
+a property of the weights, not the input distribution. Final judge
+must be end-to-end perplexity with a real forward pass.

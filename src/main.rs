@@ -13,6 +13,8 @@
 //!   tilegguf demo                    probe + example plans + quick bench
 
 mod bench;
+mod converter;
+mod dequant;
 mod gguf;
 mod gui;
 mod hw;
@@ -32,6 +34,8 @@ fn main() {
         "inspect" => cmd_inspect(rest),
         "plan" => cmd_plan(rest),
         "bench" => cmd_bench(rest),
+        "convert" => cmd_convert(rest),
+        "oracle" => cmd_oracle(rest),
         "gui" => {
             let port = flag(rest, "--port", 8787.0) as u16;
             if let Err(e) = gui::serve(port) {
@@ -63,7 +67,8 @@ fn print_help() {
          [--gpu-bw 300] [--ram-bw 40] [--ssd-bw 5] [--skip 0.7]\n  \
          tilegguf bench [--hidden 1024] [--intermediate 4096] [--tile 128]\n                 \
          [--tokens 30] [--keep 0.3] [--threads 4] [--io-threads 4]\n                 \
-         [--cache-mb 2] [--json]\n  tilegguf gui [--port 8787]\n  tilegguf demo"
+         [--cache-mb 2] [--json]\n  tilegguf convert <model.gguf> <out.ggt> [--tile 128] [--no-sort]\n  \
+         tilegguf oracle <model.ggt> [--layer 0] [--inputs 32]\n  tilegguf gui [--port 8787]\n  tilegguf demo"
     );
 }
 
@@ -93,7 +98,11 @@ fn has_flag(args: &[String], name: &str) -> bool {
 fn cmd_probe(args: &[String]) {
     let hw = probe();
     println!("== Hardware ==");
-    println!("CPU threads      : {}", hw.cpu_threads);
+    println!("CPU              : {}", hw.cpu_name);
+    println!(
+        "CPU cores        : {} physical / {} threads",
+        hw.cpu_physical_cores, hw.cpu_threads
+    );
     println!("SIMD             : {}", hw.simd.join(", "));
     println!("RAM total        : {}", fmt_bytes(hw.ram_total));
     println!("RAM available    : {}", fmt_bytes(hw.ram_available));
@@ -353,4 +362,107 @@ fn cmd_bench(args: &[String]) {
         );
     }
     println!("Note: synthetic power-law FFN — structure proof, not model quality.");
+}
+
+fn cmd_convert(args: &[String]) {
+    let (Some(src), Some(dst)) = (args.first(), args.get(1)) else {
+        eprintln!("usage: tilegguf convert <model.gguf> <out.ggt> [--tile 128] [--no-sort]");
+        std::process::exit(2);
+    };
+    let tile = flag(args, "--tile", 128.0) as usize;
+    let sort = !has_flag(args, "--no-sort");
+    match converter::convert(Path::new(src), Path::new(dst), tile, sort) {
+        Ok(r) => {
+            println!("== Converted FFN -> tiles ==");
+            println!("layers           : {}", r.layers);
+            println!("hidden           : {}", r.hidden);
+            println!("intermediate     : {}", r.intermediate);
+            println!(
+                "tiles/layer      : {} ({} neurons/tile)",
+                r.tiles_per_layer, tile
+            );
+            println!("sorted by importance: {}", r.sorted_by_importance);
+            println!("source FFN bytes : {}", fmt_bytes(r.source_ffn_bytes));
+            println!(".ggt file bytes  : {}", fmt_bytes(r.ggt_bytes));
+            println!("requant rel.error: {:.4}", r.requant_rel_error);
+            println!("written          : {dst}");
+        }
+        Err(e) => {
+            eprintln!("convert failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_oracle(args: &[String]) {
+    let Some(path) = args.first() else {
+        eprintln!("usage: tilegguf oracle <model.ggt> [--layer 0] [--inputs 32]");
+        std::process::exit(2);
+    };
+    let ggt = match converter::open_ggt(Path::new(path)) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("open .ggt failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    let layer = flag(args, "--layer", 0.0) as u32;
+    let inputs = flag(args, "--inputs", 32.0) as usize;
+    let keeps = [0.1, 0.2, 0.3, 0.4, 0.5, 0.7, 1.0];
+    // --embeddings <model.gguf>: realistic inputs from token embeddings
+    // through ffn_norm. Default Gaussian inputs hide true sparsity.
+    let emb_path = args
+        .iter()
+        .position(|a| a == "--embeddings")
+        .and_then(|i| args.get(i + 1));
+    let input_vectors = match emb_path {
+        Some(p) => match converter::embedding_inputs(Path::new(p), layer, inputs, ggt.hidden) {
+            Ok(v) => {
+                println!("input source     : token embeddings + ffn_norm (real manifold)");
+                v
+            }
+            Err(e) => {
+                eprintln!("embedding inputs failed: {e}");
+                std::process::exit(1);
+            }
+        },
+        None => {
+            println!("input source     : Gaussian (uniform activation; use --embeddings for realistic sparsity)");
+            converter::gaussian_inputs(ggt.hidden, inputs)
+        }
+    };
+    println!(
+        "manifest         : {}",
+        &ggt.manifest[..ggt.manifest.len().min(160)]
+    );
+    match converter::oracle(&ggt, layer, &input_vectors, &keeps) {
+        Ok(report) => {
+            println!(
+                "== Oracle tile-skip measurement: layer {} ({} inputs, hidden {}, intermediate {}, tile {}) ==",
+                report.layer, report.inputs, ggt.hidden, ggt.intermediate, ggt.tile_neurons
+            );
+            println!(
+                "near-zero activations (<1% of mean |a|): {:.1}%",
+                report.near_zero_fraction * 100.0
+            );
+            println!(
+                "{:>6} {:>14} {:>14} {:>12}",
+                "keep", "static err", "oracle err", "bytes ratio"
+            );
+            for row in &report.rows {
+                println!(
+                    "{:>5.0}% {:>14.4} {:>14.4} {:>11.0}%",
+                    row.keep_fraction * 100.0,
+                    row.static_rel_error,
+                    row.oracle_rel_error,
+                    row.bytes_ratio * 100.0
+                );
+            }
+            println!("static = hottest tiles by importance order; oracle = true per-token contribution (upper bound).");
+        }
+        Err(e) => {
+            eprintln!("oracle failed: {e}");
+            std::process::exit(1);
+        }
+    }
 }

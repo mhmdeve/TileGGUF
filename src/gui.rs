@@ -90,7 +90,9 @@ fn probe_json() -> String {
         })
         .collect();
     format!(
-        "{{\"cpu_threads\":{},\"simd\":[{}],\"ram_total\":{},\"ram_total_h\":\"{}\",\"ram_available\":{},\"ram_available_h\":\"{}\",\"storage_free_h\":\"{}\",\"gpus\":[{}]}}",
+        "{{\"cpu_name\":\"{}\",\"cpu_physical_cores\":{},\"cpu_threads\":{},\"simd\":[{}],\"ram_total\":{},\"ram_total_h\":\"{}\",\"ram_available\":{},\"ram_available_h\":\"{}\",\"storage_free_h\":\"{}\",\"gpus\":[{}]}}",
+        esc(&hw.cpu_name),
+        hw.cpu_physical_cores,
         hw.cpu_threads,
         hw.simd
             .iter()
@@ -231,6 +233,7 @@ th,td{text-align:right;padding:6px 6px;border-bottom:1px solid #1e293b}th:first-
 <section class="card"><h2>Hardware (live probe)</h2><div id="hw">loading…</div></section>
 
 <section class="card"><h2>Unified placement planner</h2>
+<label style="margin-top:0"><input type="checkbox" id="auto_hw" checked> Auto from hardware (available RAM / free VRAM, refreshed live)</label>
 <label>Model size <span class="val" id="model_gb_v"></span> GB</label>
 <input type="range" id="model_gb" min="0.5" max="80" step="0.1" value="4.9">
 <label>KV cache <span class="val" id="kv_gb_v"></span> GB</label>
@@ -238,7 +241,7 @@ th,td{text-align:right;padding:6px 6px;border-bottom:1px solid #1e293b}th:first-
 <label>Free VRAM <span class="val" id="vram_gb_v"></span> GB (0 = CPU only)</label>
 <input type="range" id="vram_gb" min="0" max="48" step="0.5" value="8">
 <label>Available RAM <span class="val" id="ram_gb_v"></span> GiB</label>
-<input type="range" id="ram_gb" min="2" max="128" step="1" value="16">
+<input type="range" id="ram_gb" min="1" max="128" step="0.5" value="16">
 <label>Tile skip (FFN bytes avoided) <span class="val" id="skip_v"></span></label>
 <input type="range" id="skip" min="0" max="0.9" step="0.05" value="0.7">
 <div class="mode" id="plan_mode">—</div>
@@ -266,12 +269,23 @@ const $=id=>document.getElementById(id);
 const fmtB=n=>n>=1e9?(n/1e9).toFixed(2)+' GB':n>=1e6?(n/1e6).toFixed(1)+' MB':n>=1e3?(n/1e3).toFixed(1)+' KB':n+' B';
 async function loadHw(){
   const h=await (await fetch('/api/probe')).json();
-  let rows=[['CPU threads',h.cpu_threads],['SIMD',h.simd.join(', ')],
+  let rows=[['CPU',h.cpu_name],
+    ['Cores',h.cpu_physical_cores+' physical / '+h.cpu_threads+' threads'],
+    ['SIMD',h.simd.join(', ')],
     ['RAM total',h.ram_total_h],['RAM available',h.ram_available_h],
     ['Storage free',h.storage_free_h]];
-  if(h.gpus.length) h.gpus.forEach(g=>rows.push(['GPU',g.name+' · free '+g.vram_free_h]));
+  if(h.gpus.length) h.gpus.forEach(g=>rows.push(['GPU',
+    g.name+(g.vram_free>0?' · free '+g.vram_free_h:' · VRAM unknown, set slider manually')]));
   else rows.push(['GPU','none detected (planner can simulate one)']);
   $('hw').innerHTML=rows.map(r=>`<div class="kv"><span>${r[0]}</span><b>${r[1]}</b></div>`).join('');
+  if($('auto_hw').checked){
+    // Auto-fill planner + benchmark from live available hardware.
+    $('ram_gb').value=Math.max(1,Math.round(h.ram_available/1073741824*2)/2);
+    const vramFree=h.gpus.reduce((sum,g)=>sum+g.vram_free,0);
+    $('vram_gb').value=Math.round(vramFree/1e9*2)/2;
+    $('threads').value=h.cpu_threads;
+    loadPlan();
+  }
 }
 function syncLabels(){
   for(const id of ['model_gb','kv_gb','vram_gb','ram_gb']) $(id+'_v').textContent=$(id).value;
@@ -295,7 +309,10 @@ async function loadPlan(){
   $('plan_notes').innerHTML=p.notes.map(n=>`<p class="note">• ${n}</p>`).join('');
 }
 for(const id of ['model_gb','kv_gb','vram_gb','ram_gb','skip'])
-  $(id).addEventListener('input',()=>{clearTimeout(planTimer);planTimer=setTimeout(loadPlan,120);});
+  $(id).addEventListener('input',()=>{
+    if(id==='ram_gb'||id==='vram_gb') $('auto_hw').checked=false; // manual override
+    clearTimeout(planTimer);planTimer=setTimeout(loadPlan,120);});
+$('auto_hw').addEventListener('change',loadHw);
 $('keep').addEventListener('input',syncLabels);
 $('run_bench').addEventListener('click',async()=>{
   const btn=$('run_bench');btn.disabled=true;btn.textContent='running…';
@@ -308,5 +325,5 @@ $('run_bench').addEventListener('click',async()=>{
       <td>${fmtB(r.io_bytes_per_token)}</td><td>${r.rel_error.toFixed(4)}</td></tr>`).join('');
   }finally{btn.disabled=false;btn.textContent='Run benchmark';}
 });
-loadHw();loadPlan();
+loadHw();setInterval(loadHw,5000); // live available RAM/VRAM refresh
 </script></body></html>"#;
