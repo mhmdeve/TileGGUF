@@ -470,3 +470,9 @@ tok/s slightly up despite drift.
 Attention split: QKV 15.9, scores 3.3, O 12.0 ms/token.
 MatQ4 matvec now processes row pairs sharing quantized
 input loads: O 11.9-12.1 vs 12.0-13.0 interleaved.
+
+## 30. QKV pair + prefetch rejected (2026-12-18)
+
+Pair-row QKV: qkv 18.2-18.8 vs 15.4 ms/token, reverted
+(pair kept for O/head matvec only). TILEGGUF_PREFETCH=1
+in combined mode: FFN 150.9-161.3 vs 138.5-149.4, worse.
