@@ -284,3 +284,33 @@ Note: a Linux kernel module would not raise RAM bandwidth —
 17.2 GB/s was measured from userspace; the wall is CPU math per
 byte in our compute kernel, not OS access. Hamza set the CPU
 governor to performance and vm.swappiness=10 for steadier runs.
+
+## 12. Skip-a perplexity on 496 tokens + GPU access (2026-12-18)
+
+Mixed prose+code text, Coder 1.5B + v3 tiles, Kubuntu:
+skip_a 0: 5.7516, 0.03: 5.7545 (+0.05%), 0.05: 5.9072 (+2.7%),
+0.07: 5.9657, 0.1: 6.2302. The earlier 68-token set flattered
+0.05; on 496 tokens 0.03 is the near-free point. Default
+TILEGGUF_SKIP_A is now 0.03 (env still overrides; 0 disables).
+
+GPU: Hamza added dash to render+video groups; Vulkan now sees
+Intel UHD Graphics 620 (KBL GT2) integrated GPU. It shares RAM
+bandwidth, so unified CPU+GPU value is parallel compute, not
+extra bandwidth. Vulkan compute benchmark is next.
+
+## 13. Skip-a speed + first GPU numbers (2026-12-18, Kubuntu)
+
+Skip-a interleaved (load avg ~5.2, repeat 5): 0.03 median
+156.7/157.5 vs 0 median 171.4/171.4 ms/token FFN = ~8.5%
+faster for +0.05% perplexity. Default 0.03 confirmed.
+
+Vulkan compute backend (src/gpu.rs, zero deps, dlopen
+libvulkan, embedded SPIR-V) + `gpu-bench`:
+- Thread-per-row Q4 matvec on UHD 620: 8960x1536 2.91 ms
+  (2.66 GB/s), 1536x8960 2.89 ms, 151936x1536 45.3 ms
+  (2.90 GB/s).
+- Workgroup-per-row + shared input cache: 0.44-0.75 GB/s,
+  much worse (occupancy), rejected; outputs matched.
+CPU FFN effective ~5.2 GB/s still beats naive GPU kernel;
+GPU value needs a better kernel (vectorized loads/unpack)
+running in parallel with CPU, sharing RAM bandwidth.

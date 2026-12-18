@@ -17,6 +17,8 @@ mod converter;
 mod dequant;
 mod engine;
 mod gguf;
+#[cfg(target_os = "linux")]
+mod gpu;
 mod gui;
 mod hw;
 mod plan;
@@ -40,6 +42,7 @@ fn main() {
         "oracle" => cmd_oracle(rest),
         "run" => cmd_run(rest),
         "generate" => cmd_generate(rest),
+        "gpu-bench" => cmd_gpu_bench(rest),
         "gui" => {
             let port = flag(rest, "--port", 8787.0) as u16;
             if let Err(e) = gui::serve(port) {
@@ -691,4 +694,31 @@ fn cmd_generate(args: &[String]) {
             engine::PROFILE_HEAD_NS.load(Ordering::Relaxed) as f64 / 1e6 / total,
         );
     }
+}
+
+fn cmd_gpu_bench(_args: &[String]) {
+    #[cfg(target_os = "linux")]
+    {
+        match gpu::Gpu::open() {
+            Ok(g) => {
+                println!("GPU: {}", g.device_name);
+                for (rows, cols) in [(8960usize, 1536usize), (1536, 8960), (151936, 1536)] {
+                    match g.bench_q4_matvec(rows, cols, 50) {
+                        Ok((ms, sample)) => {
+                            let bytes = rows * (cols / 32 * 18);
+                            println!(
+                                "Q4 matvec {rows}x{cols}: {ms:.3} ms ({:.2} GB/s) sample {:?}",
+                                bytes as f64 / ms / 1e6,
+                                &sample[..4.min(sample.len())]
+                            );
+                        }
+                        Err(e) => println!("gpu bench {rows}x{cols} failed: {e}"),
+                    }
+                }
+            }
+            Err(e) => println!("GPU unavailable: {e}"),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    println!("gpu-bench is Linux-only for now");
 }

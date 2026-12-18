@@ -1,0 +1,47 @@
+#version 450
+layout(local_size_x = 256) in;
+// Q4_0 matvec: one thread per row (measured faster on Intel
+// UHD 620 than workgroup-per-row: shared-memory input caching
+// kills occupancy). Weights are 18-byte blocks viewed as u32s.
+layout(std430, binding = 0) readonly buffer Weights { uint w[]; };
+layout(std430, binding = 1) readonly buffer Input { float x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Params { uint rows; uint cols; uint row_words; } p;
+
+float f16_to_f32(uint h) {
+    uint sign = (h >> 15) & 1u;
+    uint exp = (h >> 10) & 31u;
+    uint frac = h & 1023u;
+    float v;
+    if (exp == 0u) v = float(frac) * 5.9604645e-8;
+    else if (exp == 31u) v = 0.0;
+    else v = (1.0 + float(frac) / 1024.0) * exp2(float(int(exp) - 15));
+    return sign == 1u ? -v : v;
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= p.rows) return;
+    uint base = row * p.row_words;
+    float acc = 0.0;
+    uint blocks = p.cols / 32u;
+    for (uint b = 0u; b < blocks; b++) {
+        uint byte_off = b * 18u;
+        uint word_off = byte_off / 4u;
+        uint shift = (byte_off % 4u) * 8u;
+        uint w0 = w[base + word_off];
+        uint w1 = w[base + word_off + 1u];
+        uint scale_bits = shift == 0u ? (w0 & 0xffffu)
+            : ((w0 >> shift) | (w1 << (32u - shift))) & 0xffffu;
+        float d = f16_to_f32(scale_bits);
+        for (uint i = 0u; i < 16u; i++) {
+            uint boff = byte_off + 2u + i;
+            uint word = w[base + boff / 4u];
+            uint byte_v = (word >> ((boff % 4u) * 8u)) & 0xffu;
+            float lo = float(byte_v & 0xfu) - 8.0;
+            float hi = float(byte_v >> 4u) - 8.0;
+            acc += d * (lo * x[b * 32u + i] + hi * x[b * 32u + 16u + i]);
+        }
+    }
+    y[row] = acc;
+}
