@@ -431,12 +431,26 @@ unsafe fn q8_row_dot_avx2(
     _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
 }
 
+enum AttnMat {
+    Q4(MatQ4),
+    Q8(Mat),
+}
+
+impl AttnMat {
+    fn matvec(&self, x: &[f32], threads: usize) -> Vec<f32> {
+        match self {
+            AttnMat::Q4(m) => m.matvec(x, threads),
+            AttnMat::Q8(m) => m.matvec(x, threads),
+        }
+    }
+}
+
 struct Layer {
     attn_norm: Vec<f32>,
-    wq: MatQ4,
-    wk: MatQ4,
-    wv: MatQ4,
-    wo: MatQ4,
+    wq: AttnMat,
+    wk: AttnMat,
+    wv: AttnMat,
+    wo: AttnMat,
     bq: Vec<f32>,
     bk: Vec<f32>,
     bv: Vec<f32>,
@@ -535,9 +549,15 @@ impl Model {
                 .ok_or_else(|| invalid(format!("unsupported type for {name}")))?;
             Ok((rows, cols, values))
         };
-        let load_mat_q4 = |name: &str| -> io::Result<MatQ4> {
+        // TILEGGUF_ATTN=q8 restores Q8 attention for A/B testing.
+        let attn_q8 = std::env::var("TILEGGUF_ATTN").is_ok_and(|v| v == "q8");
+        let load_mat_q4 = |name: &str| -> io::Result<AttnMat> {
             let (rows, cols, values) = load_values(name)?;
-            Ok(MatQ4::from_f32(rows, cols, &values))
+            Ok(if attn_q8 {
+                AttnMat::Q8(Mat::from_f32(rows, cols, &values))
+            } else {
+                AttnMat::Q4(MatQ4::from_f32(rows, cols, &values))
+            })
         };
         let load_mat = |name: &str| -> io::Result<Mat> {
             let t = find(name)?;
