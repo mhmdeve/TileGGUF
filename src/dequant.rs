@@ -5,20 +5,25 @@
 
 use crate::gguf::type_layout;
 
+#[inline]
 pub fn f16_to_f32(h: u16) -> f32 {
+    // Fast path for normal values (every real weight scale): rebias
+    // the exponent and shift the mantissa, no powi/division. This
+    // runs once per 32-weight block in the hottest dot kernels.
+    let exp = (h >> 10) & 0x1f;
+    if exp != 0 && exp != 31 {
+        let bits =
+            ((h as u32 & 0x8000) << 16) | (((exp as u32) + 112) << 23) | ((h as u32 & 0x3ff) << 13);
+        return f32::from_bits(bits);
+    }
     let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exp = ((h >> 10) & 0x1f) as i32;
     let frac = (h & 0x3ff) as f32;
     if exp == 0 {
         sign * (frac / 1024.0) * 2f32.powi(-14)
-    } else if exp == 31 {
-        if frac == 0.0 {
-            sign * f32::INFINITY
-        } else {
-            f32::NAN
-        }
+    } else if frac == 0.0 {
+        sign * f32::INFINITY
     } else {
-        sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15)
+        f32::NAN
     }
 }
 
@@ -224,6 +229,31 @@ pub fn quantize_q4_0(values: &[f32], out: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f16_fast_path_matches_reference_all_values() {
+        for h in 0..=u16::MAX {
+            let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+            let exp = ((h >> 10) & 0x1f) as i32;
+            let frac = (h & 0x3ff) as f32;
+            let want = if exp == 0 {
+                sign * (frac / 1024.0) * 2f32.powi(-14)
+            } else if exp == 31 {
+                if frac == 0.0 {
+                    sign * f32::INFINITY
+                } else {
+                    f32::NAN
+                }
+            } else {
+                sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15)
+            };
+            let got = f16_to_f32(h);
+            assert!(
+                got == want || (got.is_nan() && want.is_nan()),
+                "h={h:#06x} got={got} want={want}"
+            );
+        }
+    }
 
     #[test]
     fn q8_0_roundtrip_values() {

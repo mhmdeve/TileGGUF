@@ -1826,13 +1826,13 @@ fn build_gpu(
         // matvec bandwidth (LM head), balance the two sides.
         // TILEGGUF_GPU_SPLIT overrides; auto-tune is opt-in
         // (TILEGGUF_SPLIT_AUTO=1, load timing is unstable),
-        // fixed 0.55 default otherwise.
+        // fixed 0.10 default otherwise (post f16 fix).
         let split: f32 = match std::env::var("TILEGGUF_GPU_SPLIT")
             .ok()
             .and_then(|v| v.parse().ok())
         {
             Some(v) => v,
-            None if !std::env::var("TILEGGUF_SPLIT_AUTO").is_ok_and(|v| v == "1") => 0.55,
+            None if !std::env::var("TILEGGUF_SPLIT_AUTO").is_ok_and(|v| v == "1") => 0.10,
             None => {
                 let x: Vec<f32> = (0..hidden).map(|i| ((i % 13) as f32 - 6.0) / 6.0).collect();
                 let cpu_started = std::time::Instant::now();
@@ -1870,9 +1870,9 @@ fn build_gpu(
                         eprintln!(
                             "split auto-tune: cpu layer {cpu_ms:.2}ms, gpu ffn est {gpu_ffn_ms:.2}ms"
                         );
-                        tuned.clamp(0.35, 0.80)
+                        tuned.clamp(0.05, 0.80)
                     }
-                    _ => 0.55,
+                    _ => 0.10,
                 }
             }
         };

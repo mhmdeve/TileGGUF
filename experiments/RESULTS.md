@@ -490,3 +490,14 @@ Load-time calibration (CPU layer time vs GPU head
 bandwidth, derated) picked 0.50 then 0.64 under load —
 unstable, no win vs fixed 0.55 (FFN 219-221 vs 212).
 Auto-tune kept opt-in TILEGGUF_SPLIT_AUTO=1.
+
+## 33. f16 fast path: huge win, split re-tune (2026-12-18)
+
+f16_to_f32 normal path used 2f32.powi + division per
+32-weight block. Bit-trick exact replacement (exhaustive
+65536-value test). Kubuntu: combined 5.64-5.86 -> 6.52-6.55
+tok/s at split 0.55, attention 31-33 -> 16 ms/token.
+CPU-only 3.58 -> 8.44 tok/s (FFN 195.7 -> 81.7, head
+37.2 -> 12.6). Output identical. CPU now much faster, so
+split optimum moved: 0.55 -> 0.10 (9.23-9.42 tok/s,
+FFN ~73-78). Default split now 0.10.
