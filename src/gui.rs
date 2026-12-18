@@ -301,7 +301,7 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
 .bubble code.inline{background:#3a3a3a;border-radius:5px;padding:1px 5px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px}
 .codeblock{background:#0d0d0d;border:1px solid var(--border);border-radius:10px;margin:10px 0;overflow:hidden}
 .codehead{display:flex;justify-content:space-between;align-items:center;background:#2a2a2a;padding:6px 12px;font-size:12px;color:var(--muted)}
-.copybtn{background:transparent;border:0;color:var(--text);cursor:pointer;font-size:12px;padding:2px 6px;border-radius:6px}
+.settings summary{cursor:pointer;font-size:14px;font-weight:600;padding:8px 4px;list-style:none}.settings summary::-webkit-details-marker{display:none}.copybtn{white-space:nowrap;background:transparent;border:0;color:var(--text);cursor:pointer;font-size:12px;padding:2px 6px;border-radius:6px}
 .copybtn:hover{background:#3a3a3a}
 .codeblock pre{margin:0;padding:14px;overflow-x:auto}
 .codeblock code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13.5px;line-height:1.55;color:#e6edf3;white-space:pre}
@@ -321,6 +321,8 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
 <aside>
 <h1>TileGGUF</h1>
 <button class="newchat" id="new_chat">＋ New chat</button>
+<details class="settings" open>
+<summary>⚙ Settings</summary>
 <label>Model</label>
 <select id="model_pick"><option value="">— pick a discovered model —</option></select>
 <label>Or GGUF path</label>
@@ -335,6 +337,7 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
 <input type="number" id="tokens" value="256" min="1" max="2048">
 <p class="note" id="data_dir"></p>
 <p class="note">Converted tiles + settings are saved in the data dir and reused — no reconverting.</p>
+</details>
 </aside>
 <main>
 <div class="topbar"><b id="top_model">TileGGUF Chat</b><span class="note" id="top_status"></span></div>
