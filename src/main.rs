@@ -539,6 +539,7 @@ fn cmd_run(args: &[String]) {
             .unwrap_or(4);
     }
     let keep = flag(args, "--keep", 1.0);
+    let repeat = (flag(args, "--repeat", 1.0) as usize).max(1);
     let ggt = match converter::open_ggt(Path::new(path)) {
         Ok(g) => g,
         Err(e) => {
@@ -546,23 +547,37 @@ fn cmd_run(args: &[String]) {
             std::process::exit(1);
         }
     };
-    match converter::run_ffn(&ggt, tokens, threads, keep) {
-        Ok(r) => {
-            println!(
-                "FFN run: {} layers, {} tokens, {} threads, keep {:.0}%",
-                r.layers,
-                r.tokens,
-                r.threads,
-                r.keep_fraction * 100.0
-            );
-            println!("ms/token (FFN only) : {:.2}", r.ms_per_token);
-            println!("FFN tok/s           : {:.1}", 1000.0 / r.ms_per_token);
-            println!("bytes/token         : {}", fmt_bytes(r.bytes_per_token));
-            println!("Note: attention/embedding/LM head not included.");
+    let mut reports = Vec::new();
+    for _ in 0..repeat {
+        match converter::run_ffn(&ggt, tokens, threads, keep) {
+            Ok(r) => reports.push(r),
+            Err(e) => {
+                eprintln!("run failed: {e}");
+                std::process::exit(1);
+            }
         }
-        Err(e) => {
-            eprintln!("run failed: {e}");
-            std::process::exit(1);
+    }
+    reports.sort_by(|a, b| a.ms_per_token.partial_cmp(&b.ms_per_token).unwrap());
+    let r = &reports[reports.len() / 2];
+    {
+        let r = r;
+        println!(
+            "FFN run: {} layers, {} tokens, {} threads, keep {:.0}%",
+            r.layers,
+            r.tokens,
+            r.threads,
+            r.keep_fraction * 100.0
+        );
+        println!("ms/token (FFN only) : {:.2}", r.ms_per_token);
+        println!("FFN tok/s           : {:.1}", 1000.0 / r.ms_per_token);
+        println!("bytes/token         : {}", fmt_bytes(r.bytes_per_token));
+        println!("Note: attention/embedding/LM head not included.");
+        if repeat > 1 {
+            let all: Vec<String> = reports
+                .iter()
+                .map(|x| format!("{:.1}", x.ms_per_token))
+                .collect();
+            println!("runs ms/token: {} (median shown above)", all.join(", "));
         }
     }
 }
