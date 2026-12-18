@@ -886,6 +886,17 @@ impl Model {
 
     /// One forward step; kv cache grows by one position.
     pub fn forward(&self, token: u32, pos: usize, kv: &mut KvCache) -> Vec<f32> {
+        let h = self.forward_hidden(token, pos, kv);
+        let head_started = std::time::Instant::now();
+        let logits = self
+            .gpu_head_forward(&h)
+            .unwrap_or_else(|| self.lm_head.matvec(&h, self.threads));
+        profile_add(&PROFILE_HEAD_NS, head_started);
+        logits
+    }
+
+    /// Forward up to the normed hidden state (before LM head).
+    pub fn forward_hidden(&self, token: u32, pos: usize, kv: &mut KvCache) -> Vec<f32> {
         let hidden = self.hidden;
         let mut x: Vec<f32> = self.embedding.row_f32(token as usize);
 
@@ -978,13 +989,21 @@ impl Model {
             profile_add(&PROFILE_FFN_NS, ffn_started);
         }
 
-        let h = self.rms_norm(&x, &self.output_norm);
+        self.rms_norm(&x, &self.output_norm)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn gpu_head_argmax(&self, h: &[f32]) -> Option<u32> {
+        let (gpu, id) = (self.gpu.as_ref()?, self.gpu_head?);
         let head_started = std::time::Instant::now();
-        let logits = self
-            .gpu_head_forward(&h)
-            .unwrap_or_else(|| self.lm_head.matvec(&h, self.threads));
+        let out = gpu.lock().unwrap().matvec_argmax(id, h).ok();
         profile_add(&PROFILE_HEAD_NS, head_started);
-        logits
+        out
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn gpu_head_argmax(&self, _h: &[f32]) -> Option<u32> {
+        None
     }
 
     #[cfg(target_os = "linux")]
@@ -1329,6 +1348,38 @@ impl Model {
         temperature: f32,
         mut on_token: impl FnMut(u32),
     ) -> Vec<u32> {
+        // Greedy fast path: GPU LM head + argmax, no logits copy.
+        if temperature == 0.0
+            && !std::env::var("TILEGGUF_SPEC").is_ok_and(|v| v == "1")
+            && !std::env::var("TILEGGUF_ARGMAX").is_ok_and(|v| v == "0")
+        {
+            let mut kv = KvCache::new(self.layers.len(), self.kv_heads * self.head_dim);
+            let mut hidden = Vec::new();
+            for (pos, &token) in prompt_ids.iter().enumerate() {
+                hidden = self.forward_hidden(token, pos, &mut kv);
+            }
+            if let Some(mut next) = self.gpu_head_argmax(&hidden) {
+                let mut generated = Vec::new();
+                let mut pos = prompt_ids.len();
+                while generated.len() < max_tokens {
+                    if next == self.tokenizer.eos_id {
+                        break;
+                    }
+                    generated.push(next);
+                    on_token(next);
+                    if generated.len() >= max_tokens {
+                        break;
+                    }
+                    hidden = self.forward_hidden(next, pos, &mut kv);
+                    pos += 1;
+                    match self.gpu_head_argmax(&hidden) {
+                        Some(n) => next = n,
+                        None => break,
+                    }
+                }
+                return generated;
+            }
+        }
         let mut kv = KvCache::new(self.layers.len(), self.kv_heads * self.head_dim);
         let mut logits = Vec::new();
         for (pos, &token) in prompt_ids.iter().enumerate() {

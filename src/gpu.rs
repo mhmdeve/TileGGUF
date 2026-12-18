@@ -1222,6 +1222,10 @@ pub struct GpuMatvec {
     gpu: Gpu,
     pipeline: Handle,
     batch_pipeline: Handle,
+    argmax_pipeline: Handle,
+    argmax_layout: Handle,
+    argmax_set: Handle,
+    partials_ptr: *mut c_void,
     pipe_layout: Handle,
     set_layout: Handle,
     pool: Handle,
@@ -1255,6 +1259,7 @@ impl GpuMatvec {
         // Batch buffers for speculative verification (max 8).
         let (bxbuf, _bxm, bxptr) = gpu.make_buffer((max_cols * 8 * 4) as u64)?;
         let (bybuf, _bym, byptr) = gpu.make_buffer((max_rows * 8 * 4) as u64)?;
+        let (partials_buf, _pm, partials_ptr) = gpu.make_buffer(1024 * 8)?;
         unsafe {
             let spirv: &[u8] = include_bytes!("../shaders/q4_matvec_packed.spv");
             let module_info = ShaderModuleCreateInfo {
@@ -1386,15 +1391,109 @@ impl GpuMatvec {
                 ),
                 "batch pipeline",
             )?;
+            // Argmax pipeline: 2 bindings (logits, partials).
+            let argmax_bindings: Vec<DescriptorSetLayoutBinding> = (0..2u32)
+                .map(|i| DescriptorSetLayoutBinding {
+                    binding: i,
+                    descriptor_type: STORAGE_BUFFER,
+                    descriptor_count: 1,
+                    stage_flags: COMPUTE_STAGE,
+                    p_immutable_samplers: ptr::null(),
+                })
+                .collect();
+            let argmax_layout_info = DescriptorSetLayoutCreateInfo {
+                s_type: 32,
+                p_next: ptr::null(),
+                flags: 0,
+                binding_count: 2,
+                p_bindings: argmax_bindings.as_ptr(),
+            };
+            let mut argmax_layout: Handle = 0;
+            check(
+                vkCreateDescriptorSetLayout(
+                    gpu.device,
+                    &argmax_layout_info,
+                    ptr::null(),
+                    &mut argmax_layout,
+                ),
+                "argmax set layout",
+            )?;
+            let argmax_pipe_layout_info = PipelineLayoutCreateInfo {
+                s_type: 30,
+                p_next: ptr::null(),
+                flags: 0,
+                set_layout_count: 1,
+                p_set_layouts: &argmax_layout,
+                push_constant_range_count: 1,
+                p_push_constant_ranges: &push,
+            };
+            let mut argmax_pipe_layout: Handle = 0;
+            check(
+                vkCreatePipelineLayout(
+                    gpu.device,
+                    &argmax_pipe_layout_info,
+                    ptr::null(),
+                    &mut argmax_pipe_layout,
+                ),
+                "argmax pipeline layout",
+            )?;
+            let argmax_spirv: &[u8] = include_bytes!("../shaders/argmax.spv");
+            let argmax_module_info = ShaderModuleCreateInfo {
+                s_type: 16,
+                p_next: ptr::null(),
+                flags: 0,
+                code_size: argmax_spirv.len(),
+                p_code: argmax_spirv.as_ptr() as *const u32,
+            };
+            let mut argmax_module: Handle = 0;
+            check(
+                vkCreateShaderModule(
+                    gpu.device,
+                    &argmax_module_info,
+                    ptr::null(),
+                    &mut argmax_module,
+                ),
+                "argmax shader module",
+            )?;
+            let argmax_pipe_info = ComputePipelineCreateInfo {
+                s_type: 29,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: PipelineShaderStageCreateInfo {
+                    s_type: 18,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    stage: COMPUTE_STAGE,
+                    module: argmax_module,
+                    p_name: main_name.as_ptr(),
+                    p_specialization_info: ptr::null(),
+                },
+                layout: argmax_pipe_layout,
+                base_pipeline_handle: 0,
+                base_pipeline_index: -1,
+                _pad: 0,
+            };
+            let mut argmax_pipeline: Handle = 0;
+            check(
+                vkCreateComputePipelines(
+                    gpu.device,
+                    0,
+                    1,
+                    &argmax_pipe_info,
+                    ptr::null(),
+                    &mut argmax_pipeline,
+                ),
+                "argmax pipeline",
+            )?;
             let pool_size = DescriptorPoolSize {
                 ty: STORAGE_BUFFER,
-                descriptor_count: (max_matrices * 12) as u32,
+                descriptor_count: (max_matrices * 12 + 2) as u32,
             };
             let pool_info = DescriptorPoolCreateInfo {
                 s_type: 33,
                 p_next: ptr::null(),
                 flags: 0,
-                max_sets: (max_matrices * 3) as u32,
+                max_sets: (max_matrices * 3 + 1) as u32,
                 pool_size_count: 1,
                 p_pool_sizes: &pool_size,
             };
@@ -1403,6 +1502,48 @@ impl GpuMatvec {
                 vkCreateDescriptorPool(gpu.device, &pool_info, ptr::null(), &mut pool),
                 "descriptor pool",
             )?;
+            let argmax_set = {
+                let set_alloc = DescriptorSetAllocateInfo {
+                    s_type: 34,
+                    p_next: ptr::null(),
+                    descriptor_pool: pool,
+                    descriptor_set_count: 1,
+                    p_set_layouts: &argmax_layout,
+                };
+                let mut set: Handle = 0;
+                check(
+                    vkAllocateDescriptorSets(gpu.device, &set_alloc, &mut set),
+                    "argmax descriptor set",
+                )?;
+                let infos = [
+                    DescriptorBufferInfo {
+                        buffer: ybuf0,
+                        offset: 0,
+                        range: (max_rows * 4) as u64,
+                    },
+                    DescriptorBufferInfo {
+                        buffer: partials_buf,
+                        offset: 0,
+                        range: 1024 * 8,
+                    },
+                ];
+                let writes: Vec<WriteDescriptorSet> = (0..2)
+                    .map(|i| WriteDescriptorSet {
+                        s_type: 35,
+                        p_next: ptr::null(),
+                        dst_set: set,
+                        dst_binding: i as u32,
+                        dst_array_element: 0,
+                        descriptor_count: 1,
+                        descriptor_type: STORAGE_BUFFER,
+                        p_image_info: ptr::null(),
+                        p_buffer_info: &infos[i],
+                        p_texel_buffer_view: ptr::null(),
+                    })
+                    .collect();
+                vkUpdateDescriptorSets(gpu.device, 2, writes.as_ptr(), 0, ptr::null());
+                set
+            };
             let cmd_pool_info = CommandPoolCreateInfo {
                 s_type: 39,
                 p_next: ptr::null(),
@@ -1442,6 +1583,10 @@ impl GpuMatvec {
                 gpu,
                 pipeline,
                 batch_pipeline,
+                argmax_pipeline,
+                argmax_layout: argmax_pipe_layout,
+                argmax_set,
+                partials_ptr,
                 pipe_layout,
                 set_layout,
                 pool,
@@ -1716,6 +1861,82 @@ impl GpuMatvec {
             )?;
             ptr::copy_nonoverlapping(self.byptr as *const f32, ys.as_mut_ptr(), ys.len());
             Ok(())
+        }
+    }
+
+    /// Matvec + GPU argmax: returns argmax index without copying
+    /// all logits back (greedy LM head).
+    pub fn matvec_argmax(&mut self, id: usize, x: &[f32]) -> Result<u32, String> {
+        let (_, _, rows, _, _, _) = self.matrices[id];
+        self.submit(0, id, x)?;
+        unsafe {
+            check(
+                vkWaitForFences(self.gpu.device, 1, &self.fence[0], 1, u64::MAX),
+                "wait fence",
+            )?;
+            let cmd = self.cmd[1];
+            check(vkResetCommandBuffer(cmd, 0), "reset cmd")?;
+            let begin = CommandBufferBeginInfo {
+                s_type: 42,
+                p_next: ptr::null(),
+                flags: 0,
+                p_inheritance_info: ptr::null(),
+            };
+            check(vkBeginCommandBuffer(cmd, &begin), "begin cmd")?;
+            vkCmdBindPipeline(cmd, 1, self.argmax_pipeline);
+            vkCmdBindDescriptorSets(
+                cmd,
+                1,
+                self.argmax_layout,
+                0,
+                1,
+                &self.argmax_set,
+                0,
+                ptr::null(),
+            );
+            let params = [rows as u32, 0u32, 0u32];
+            vkCmdPushConstants(
+                cmd,
+                self.argmax_layout,
+                COMPUTE_STAGE,
+                0,
+                12,
+                params.as_ptr() as *const c_void,
+            );
+            let groups = (rows as u32).div_ceil(256);
+            vkCmdDispatch(cmd, groups, 1, 1);
+            check(vkEndCommandBuffer(cmd), "end cmd")?;
+            let submit = SubmitInfo {
+                s_type: 4,
+                p_next: ptr::null(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: ptr::null(),
+                p_wait_dst_stage_mask: ptr::null(),
+                command_buffer_count: 1,
+                p_command_buffers: &cmd,
+                signal_semaphore_count: 0,
+                p_signal_semaphores: ptr::null(),
+            };
+            vkResetFences(self.gpu.device, 1, &self.fence[1]);
+            check(
+                vkQueueSubmit(self.gpu.queue, 1, &submit, self.fence[1]),
+                "submit",
+            )?;
+            check(
+                vkWaitForFences(self.gpu.device, 1, &self.fence[1], 1, u64::MAX),
+                "wait fence",
+            )?;
+            let partials =
+                std::slice::from_raw_parts(self.partials_ptr as *const f32, groups as usize * 2);
+            let mut best = 0u32;
+            let mut best_val = f32::MIN;
+            for i in 0..groups as usize {
+                if partials[i * 2] > best_val {
+                    best_val = partials[i * 2];
+                    best = partials[i * 2 + 1] as u32;
+                }
+            }
+            Ok(best)
         }
     }
 

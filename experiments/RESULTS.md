@@ -400,3 +400,9 @@ persistent pool. CPU-only interleaved: attention 56.8-57.0
 vs 72.4-73.1 ms/token pool-off (-22%). Note machine clocks
 were low during measurement (1.5-1.7 GHz, Chrome active);
 relative A/B is the signal.
+
+## 21. GPU argmax LM head (2026-12-18)
+
+Greedy path: GPU matvec + argmax reduction shader, no 152k
+logits copy/scan. Interleaved: lm_head 18.8-19.0 vs 24.9
+ms/token without (-24%). TILEGGUF_ARGMAX=0 disables.

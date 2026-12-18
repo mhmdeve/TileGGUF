@@ -1,0 +1,27 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, binding = 1) writeonly buffer Partials { vec2 p[]; };
+layout(push_constant) uniform Params { uint n; } params;
+shared float s_val[256];
+shared uint s_idx[256];
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    float v = i < params.n ? x[i] : -3.4e38;
+    s_val[gl_LocalInvocationID.x] = v;
+    s_idx[gl_LocalInvocationID.x] = i;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (gl_LocalInvocationID.x < stride) {
+            uint o = gl_LocalInvocationID.x + stride;
+            if (s_val[o] > s_val[gl_LocalInvocationID.x]) {
+                s_val[gl_LocalInvocationID.x] = s_val[o];
+                s_idx[gl_LocalInvocationID.x] = s_idx[o];
+            }
+        }
+        barrier();
+    }
+    if (gl_LocalInvocationID.x == 0u) {
+        p[gl_WorkGroupID.x] = vec2(s_val[0], float(s_idx[0]));
+    }
+}
