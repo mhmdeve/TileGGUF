@@ -942,6 +942,17 @@ impl Gpu {
         cols: usize,
         iters: usize,
     ) -> Result<(f64, Vec<f32>), String> {
+        self.bench_packed_variant(rows, cols, iters, 0)
+    }
+
+    /// variant: 0 = packed, 1 = packed local128, 2 = packed 2 rows/thread
+    pub fn bench_packed_variant(
+        &self,
+        rows: usize,
+        cols: usize,
+        iters: usize,
+        variant: u32,
+    ) -> Result<(f64, Vec<f32>), String> {
         let weight_bytes = rows * cols / 2;
         let scale_bytes = rows * (cols / 32) * 2;
         let (wbuf, _wmem, wptr) = self.make_buffer(weight_bytes as u64)?;
@@ -971,9 +982,17 @@ impl Gpu {
                 (xbuf, (cols * 4) as u64),
                 (ybuf, (rows * 4) as u64),
             ],
-            include_bytes!("../shaders/q4_matvec_packed.spv"),
+            match variant {
+                1 => include_bytes!("../shaders/q4_matvec_packed_ls128.spv") as &[u8],
+                2 => include_bytes!("../shaders/q4_matvec_packed_r2.spv") as &[u8],
+                _ => include_bytes!("../shaders/q4_matvec_packed.spv") as &[u8],
+            },
             [rows as u32, cols as u32, 0],
-            rows,
+            match variant {
+                1 => rows * 2,
+                2 => rows / 2,
+                _ => rows,
+            },
             iters,
             yptr,
         )

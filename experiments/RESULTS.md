@@ -433,3 +433,12 @@ the "small" draft too expensive vs main ~300ms/token
 under current clocks. Kept opt-in --draft/--draft-ggt;
 needs a much cheaper draft (head-pruned or layer-skip)
 to win here.
+
+## 25. GPU shader variants rejected (2026-12-18)
+
+packed-ls128 and packed-r2 (2 rows/thread) both slower
+than packed ls256 on all shapes (e.g. 8960x1536: 7.64 vs
+7.06 vs 4.46 GB/s), samples identical. Current packed
+kernel stays. Clean-clock combined benchmark same day:
+5.10 tok/s, profile attention 26 / FFN 155 / head 15
+ms/token.

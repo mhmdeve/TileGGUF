@@ -1,0 +1,53 @@
+#version 450
+layout(local_size_x = 128) in;
+// Repacked Q4 matvec: weights as u32 per 8 values (nibbles in
+// order), scales as packed f16 pairs in a separate buffer.
+// One thread per row, vectorized x loads.
+layout(std430, binding = 0) readonly buffer Weights { uint w[]; };
+layout(std430, binding = 1) readonly buffer Scales { uint s[]; };
+layout(std430, binding = 2) readonly buffer Input { vec4 x[]; };
+layout(std430, binding = 3) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Params { uint rows; uint cols; } p;
+
+float f16_to_f32(uint h) {
+    uint sign = (h >> 15) & 1u;
+    uint exp = (h >> 10) & 31u;
+    uint frac = h & 1023u;
+    float v;
+    if (exp == 0u) v = float(frac) * 5.9604645e-8;
+    else if (exp == 31u) v = 0.0;
+    else v = (1.0 + float(frac) / 1024.0) * exp2(float(int(exp) - 15));
+    return sign == 1u ? -v : v;
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= p.rows) return;
+    uint words_per_row = p.cols / 8u;
+    uint base = row * words_per_row;
+    uint blocks = p.cols / 32u;
+    float acc = 0.0;
+    for (uint b = 0u; b < blocks; b++) {
+        uint scale_pair = s[row * (blocks / 2u) + b / 2u];
+        float d = f16_to_f32(b % 2u == 0u ? (scale_pair & 0xffffu) : (scale_pair >> 16u));
+        float block_acc = 0.0;
+        for (uint k = 0u; k < 4u; k++) {
+            uint packed = w[base + b * 4u + k];
+            vec4 xv0 = x[b * 8u + k * 2u];
+            vec4 xv1 = x[b * 8u + k * 2u + 1u];
+            vec4 wv0 = vec4(
+                float(packed & 0xfu) - 8.0,
+                float((packed >> 4u) & 0xfu) - 8.0,
+                float((packed >> 8u) & 0xfu) - 8.0,
+                float((packed >> 12u) & 0xfu) - 8.0);
+            vec4 wv1 = vec4(
+                float((packed >> 16u) & 0xfu) - 8.0,
+                float((packed >> 20u) & 0xfu) - 8.0,
+                float((packed >> 24u) & 0xfu) - 8.0,
+                float((packed >> 28u) & 0xfu) - 8.0);
+            block_acc += dot(wv0, xv0) + dot(wv1, xv1);
+        }
+        acc += d * block_acc;
+    }
+    y[row] = acc;
+}

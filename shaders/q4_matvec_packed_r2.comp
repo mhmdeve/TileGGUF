@@ -1,0 +1,54 @@
+#version 450
+layout(local_size_x = 256) in;
+// Two rows per thread, sharing input loads.
+layout(std430, binding = 0) readonly buffer Weights { uint w[]; };
+layout(std430, binding = 1) readonly buffer Scales { uint s[]; };
+layout(std430, binding = 2) readonly buffer Input { vec4 x[]; };
+layout(std430, binding = 3) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Params { uint rows; uint cols; } p;
+float f16_to_f32(uint h) {
+    uint sign = (h >> 15) & 1u;
+    uint exp = (h >> 10) & 31u;
+    uint frac = h & 1023u;
+    float v;
+    if (exp == 0u) v = float(frac) * 5.9604645e-8;
+    else if (exp == 31u) v = 0.0;
+    else v = (1.0 + float(frac) / 1024.0) * exp2(float(int(exp) - 15));
+    return sign == 1u ? -v : v;
+}
+vec4 unpack_lo(uint packed) {
+    return vec4(float(packed & 0xfu) - 8.0, float((packed >> 4u) & 0xfu) - 8.0,
+                float((packed >> 8u) & 0xfu) - 8.0, float((packed >> 12u) & 0xfu) - 8.0);
+}
+vec4 unpack_hi(uint packed) {
+    return vec4(float((packed >> 16u) & 0xfu) - 8.0, float((packed >> 20u) & 0xfu) - 8.0,
+                float((packed >> 24u) & 0xfu) - 8.0, float((packed >> 28u) & 0xfu) - 8.0);
+}
+void main() {
+    uint row = gl_GlobalInvocationID.x * 2u;
+    if (row >= p.rows) return;
+    uint words_per_row = p.cols / 8u;
+    uint blocks = p.cols / 32u;
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    for (uint b = 0u; b < blocks; b++) {
+        uint sp0 = s[row * (blocks / 2u) + b / 2u];
+        uint sp1 = s[(row + 1u) * (blocks / 2u) + b / 2u];
+        float d0 = f16_to_f32(b % 2u == 0u ? (sp0 & 0xffffu) : (sp0 >> 16u));
+        float d1 = f16_to_f32(b % 2u == 0u ? (sp1 & 0xffffu) : (sp1 >> 16u));
+        float ba0 = 0.0;
+        float ba1 = 0.0;
+        for (uint k = 0u; k < 4u; k++) {
+            vec4 xv0 = x[b * 8u + k * 2u];
+            vec4 xv1 = x[b * 8u + k * 2u + 1u];
+            uint p0 = w[row * words_per_row + b * 4u + k];
+            uint p1 = w[(row + 1u) * words_per_row + b * 4u + k];
+            ba0 += dot(unpack_lo(p0), xv0) + dot(unpack_hi(p0), xv1);
+            ba1 += dot(unpack_lo(p1), xv0) + dot(unpack_hi(p1), xv1);
+        }
+        acc0 += d0 * ba0;
+        acc1 += d1 * ba1;
+    }
+    y[row] = acc0;
+    if (row + 1u < p.rows) y[row + 1u] = acc1;
+}

@@ -761,6 +761,8 @@ fn cmd_gpu_bench(_args: &[String]) {
                     for (label, result) in [
                         ("q4", g.bench_q4_matvec(rows, cols, 50)),
                         ("packed", g.bench_q4_matvec_packed(rows, cols, 50)),
+                        ("packed-ls128", g.bench_packed_variant(rows, cols, 50, 1)),
+                        ("packed-r2", g.bench_packed_variant(rows, cols, 50, 2)),
                     ] {
                         match result {
                             Ok((ms, sample)) => {
