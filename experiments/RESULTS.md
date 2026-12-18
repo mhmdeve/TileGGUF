@@ -392,3 +392,11 @@ Speed: no gain measured (3.04-3.05 vs 3.07 tok/s interleaved
 under thermal drift) - proposals are rare in non-repetitive
 text and attention still scales per verified token. Kept
 opt-in; a cheap draft model is the missing piece.
+
+## 20. QKV pool dispatch (2026-12-18)
+
+Fused QKV still spawned scoped threads per layer; moved to
+persistent pool. CPU-only interleaved: attention 56.8-57.0
+vs 72.4-73.1 ms/token pool-off (-22%). Note machine clocks
+were low during measurement (1.5-1.7 GHz, Chrome active);
+relative A/B is the signal.

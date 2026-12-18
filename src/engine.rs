@@ -554,32 +554,26 @@ fn matvec_qkv_fused(
             let total = q.rows + k.rows + v.rows;
             let mut out = vec![0f32; total];
             let chunk = total.div_ceil(threads.max(1));
-            std::thread::scope(|scope| {
-                let mut rest: &mut [f32] = &mut out;
-                let mut start = 0usize;
-                while start < total {
-                    let end = (start + chunk).min(total);
-                    let (part, tail) = rest.split_at_mut(end - start);
-                    rest = tail;
-                    let q8x = &q8x;
-                    scope.spawn(move || {
-                        for (i, global) in (start..end).enumerate() {
-                            // Map concatenated row to its matrix.
-                            let (mat, row) = if global < mats[0].rows {
-                                (mats[0], global)
-                            } else if global < mats[0].rows + mats[1].rows {
-                                (mats[1], global - mats[0].rows)
-                            } else {
-                                (mats[2], global - mats[0].rows - mats[1].rows)
-                            };
-                            let row_bytes = mat.cols / 32 * 18;
-                            part[i] = converter::q4_dot_q8(
-                                &mat.data[row * row_bytes..(row + 1) * row_bytes],
-                                q8x,
-                            );
-                        }
-                    });
-                    start = end;
+            let out_ptr = SyncPtr(out.as_mut_ptr());
+            crate::pool::parallel(threads, &|worker| {
+                let start = worker * chunk;
+                let end = (start + chunk).min(total);
+                for global in start..end {
+                    let (mat, row) = if global < mats[0].rows {
+                        (mats[0], global)
+                    } else if global < mats[0].rows + mats[1].rows {
+                        (mats[1], global - mats[0].rows)
+                    } else {
+                        (mats[2], global - mats[0].rows - mats[1].rows)
+                    };
+                    let row_bytes = mat.cols / 32 * 18;
+                    // SAFETY: disjoint row ranges per worker.
+                    unsafe {
+                        *out_ptr.get().add(global) = converter::q4_dot_q8(
+                            &mat.data[row * row_bytes..(row + 1) * row_bytes],
+                            &q8x,
+                        );
+                    }
                 }
             });
             let v_out = out.split_off(q.rows + k.rows);
@@ -592,34 +586,29 @@ fn matvec_qkv_fused(
             let total = q.rows + k.rows + v.rows;
             let mut out = vec![0f32; total];
             let chunk = total.div_ceil(threads.max(1));
-            std::thread::scope(|scope| {
-                let mut rest: &mut [f32] = &mut out;
-                let mut start = 0usize;
-                while start < total {
-                    let end = (start + chunk).min(total);
-                    let (part, tail) = rest.split_at_mut(end - start);
-                    rest = tail;
-                    let (xq, xscales) = (&xq, &xscales);
-                    scope.spawn(move || {
-                        for (i, global) in (start..end).enumerate() {
-                            let (mat, row) = if global < mats[0].rows {
-                                (mats[0], global)
-                            } else if global < mats[0].rows + mats[1].rows {
-                                (mats[1], global - mats[0].rows)
-                            } else {
-                                (mats[2], global - mats[0].rows - mats[1].rows)
-                            };
-                            part[i] = q8_row_dot(
-                                &mat.data,
-                                &mat.block_sums,
-                                row,
-                                mat.cols / 32,
-                                xq,
-                                xscales,
-                            );
-                        }
-                    });
-                    start = end;
+            let out_ptr = SyncPtr(out.as_mut_ptr());
+            crate::pool::parallel(threads, &|worker| {
+                let start = worker * chunk;
+                let end = (start + chunk).min(total);
+                for global in start..end {
+                    let (mat, row) = if global < mats[0].rows {
+                        (mats[0], global)
+                    } else if global < mats[0].rows + mats[1].rows {
+                        (mats[1], global - mats[0].rows)
+                    } else {
+                        (mats[2], global - mats[0].rows - mats[1].rows)
+                    };
+                    // SAFETY: disjoint row ranges per worker.
+                    unsafe {
+                        *out_ptr.get().add(global) = q8_row_dot(
+                            &mat.data,
+                            &mat.block_sums,
+                            row,
+                            mat.cols / 32,
+                            &xq,
+                            &xscales,
+                        );
+                    }
                 }
             });
             let v_out = out.split_off(q.rows + k.rows);
