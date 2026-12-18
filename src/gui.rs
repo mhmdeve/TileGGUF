@@ -301,7 +301,7 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
 .bubble code.inline{background:#3a3a3a;border-radius:5px;padding:1px 5px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px}
 .codeblock{background:#0d0d0d;border:1px solid var(--border);border-radius:10px;margin:10px 0;overflow:hidden}
 .codehead{display:flex;justify-content:space-between;align-items:center;background:#2a2a2a;padding:6px 12px;font-size:12px;color:var(--muted)}
-.settings summary{cursor:pointer;font-size:14px;font-weight:600;padding:8px 4px;list-style:none}.settings summary::-webkit-details-marker{display:none}.copybtn{white-space:nowrap;background:transparent;border:0;color:var(--text);cursor:pointer;font-size:12px;padding:2px 6px;border-radius:6px}
+.settings-page{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;z-index:50}.settings-page[hidden]{display:none}.settings-card{background:#2f2f2f;border:1px solid var(--border);border-radius:16px;padding:22px;width:min(520px,92vw);max-height:90vh;overflow-y:auto}.settings-head{display:flex;justify-content:space-between;align-items:center}.settings-head h2{margin:0;font-size:18px}.settings summary{cursor:pointer;font-size:14px;font-weight:600;padding:8px 4px;list-style:none}.settings summary::-webkit-details-marker{display:none}.copybtn{white-space:nowrap;background:transparent;border:0;color:var(--text);cursor:pointer;font-size:12px;padding:2px 6px;border-radius:6px}
 .copybtn:hover{background:#3a3a3a}
 .codeblock pre{margin:0;padding:14px;overflow-x:auto}
 .codeblock code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13.5px;line-height:1.55;color:#e6edf3;white-space:pre}
@@ -321,8 +321,12 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
 <aside>
 <h1>TileGGUF</h1>
 <button class="newchat" id="new_chat">＋ New chat</button>
-<details class="settings" open>
-<summary>⚙ Settings</summary>
+<div style="flex:1"></div>
+<button class="newchat" id="open_settings">⚙ Settings</button>
+</aside>
+<div id="settings_page" class="settings-page" hidden>
+<div class="settings-card">
+<div class="settings-head"><h2>Settings</h2><button class="copybtn" id="close_settings">✕ Close</button></div>
 <label>Model</label>
 <select id="model_pick"><option value="">— pick a discovered model —</option></select>
 <label>Or GGUF path</label>
@@ -337,8 +341,8 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
 <input type="number" id="tokens" value="256" min="1" max="2048">
 <p class="note" id="data_dir"></p>
 <p class="note">Converted tiles + settings are saved in the data dir and reused — no reconverting.</p>
-</details>
-</aside>
+</div>
+</div>
 <main>
 <div class="topbar"><b id="top_model">TileGGUF Chat</b><span class="note" id="top_status"></span></div>
 <div id="msgs"><div class="thread" id="thread">
@@ -420,6 +424,9 @@ async function loadModels(){
     $('data_dir').textContent='Data dir: '+r.data_dir;
   }catch(e){}
 }
+$('open_settings').addEventListener('click',()=>{$('settings_page').hidden=false;loadModels();});
+$('close_settings').addEventListener('click',()=>{$('settings_page').hidden=true;});
+$('settings_page').addEventListener('click',e=>{if(e.target.id==='settings_page')e.target.hidden=true;});
 $('model_pick').addEventListener('change',e=>{if(e.target.value)$('model_path').value=e.target.value;});
 $('load_btn').addEventListener('click',async()=>{
   const path=$('model_path').value.trim();if(!path)return;
@@ -983,6 +990,14 @@ fn chat_models() -> String {
     if let Some(last) = config_get("model") {
         if let Some(parent) = std::path::Path::new(&last).parent() {
             dirs.push(parent.to_path_buf());
+        }
+    }
+    // Also scan one level of subdirectories under home.
+    if let Ok(entries) = std::fs::read_dir(&home) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                dirs.push(entry.path());
+            }
         }
     }
     let mut found: Vec<(String, u64)> = Vec::new();
