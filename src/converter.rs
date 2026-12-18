@@ -1354,7 +1354,7 @@ fn fuse_gu_enabled() -> bool {
 
 /// Gate+up dots sharing quantized-input loads (experiment:
 /// TILEGGUF_FUSE_GU=1).
-fn q4_dot_q8_pair(gate: &[u8], up: &[u8], x: &Q8Input) -> (f32, f32) {
+pub fn q4_dot_q8_pair(gate: &[u8], up: &[u8], x: &Q8Input) -> (f32, f32) {
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx2") {

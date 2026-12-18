@@ -395,13 +395,26 @@ impl MatQ4 {
         crate::pool::parallel(threads, &|worker| {
             let s = start + worker * chunk_rows;
             let e = (s + chunk_rows).min(end);
-            for row in s..e {
+            let mut row = s;
+            while row < e {
                 // SAFETY: disjoint row ranges per worker.
                 unsafe {
-                    *out_ptr.get().add(row - start) = converter::q4_dot_q8(
-                        &self.data[row * row_bytes..(row + 1) * row_bytes],
-                        &q8x,
-                    );
+                    if row + 1 < e {
+                        let (a, b) = converter::q4_dot_q8_pair(
+                            &self.data[row * row_bytes..(row + 1) * row_bytes],
+                            &self.data[(row + 1) * row_bytes..(row + 2) * row_bytes],
+                            &q8x,
+                        );
+                        *out_ptr.get().add(row - start) = a;
+                        *out_ptr.get().add(row + 1 - start) = b;
+                        row += 2;
+                    } else {
+                        *out_ptr.get().add(row - start) = converter::q4_dot_q8(
+                            &self.data[row * row_bytes..(row + 1) * row_bytes],
+                            &q8x,
+                        );
+                        row += 1;
+                    }
                 }
             }
         });
@@ -417,13 +430,26 @@ impl MatQ4 {
         crate::pool::parallel(threads, &|worker| {
             let start = worker * chunk_rows;
             let end = (start + chunk_rows).min(self.rows);
-            for row in start..end {
+            let mut row = start;
+            while row < end {
                 // SAFETY: each worker writes a disjoint row range.
                 unsafe {
-                    *out_ptr.get().add(row) = converter::q4_dot_q8(
-                        &self.data[row * row_bytes..(row + 1) * row_bytes],
-                        &q8x,
-                    );
+                    if row + 1 < end {
+                        let (a, b) = converter::q4_dot_q8_pair(
+                            &self.data[row * row_bytes..(row + 1) * row_bytes],
+                            &self.data[(row + 1) * row_bytes..(row + 2) * row_bytes],
+                            &q8x,
+                        );
+                        *out_ptr.get().add(row) = a;
+                        *out_ptr.get().add(row + 1) = b;
+                        row += 2;
+                    } else {
+                        *out_ptr.get().add(row) = converter::q4_dot_q8(
+                            &self.data[row * row_bytes..(row + 1) * row_bytes],
+                            &q8x,
+                        );
+                        row += 1;
+                    }
                 }
             }
         });
@@ -639,6 +665,9 @@ struct Layer {
 
 pub static PROFILE_ATTN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PROFILE_FFN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PROFILE_QKV_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PROFILE_SCORES_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PROFILE_O_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PROFILE_HEAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn profile_add(counter: &std::sync::atomic::AtomicU64, started: std::time::Instant) {
@@ -909,6 +938,7 @@ impl Model {
             let attn_started = std::time::Instant::now();
             // Attention block.
             let h = self.rms_norm(&x, &layer.attn_norm);
+            let qkv_started = std::time::Instant::now();
             let (mut q, mut k, mut v) = self
                 .gpu_qkv_forward(li, layer, &h)
                 .unwrap_or_else(|| matvec_qkv(&layer.wq, &layer.wk, &layer.wv, &h, self.threads));
@@ -924,6 +954,8 @@ impl Model {
             self.apply_rope(&mut q, pos, self.heads);
             self.apply_rope(&mut k, pos, self.kv_heads);
             kv.push(li, &k, &v);
+            profile_add(&PROFILE_QKV_NS, qkv_started);
+            let scores_started = std::time::Instant::now();
 
             let group = self.heads / self.kv_heads;
             let scale = 1.0 / (self.head_dim as f32).sqrt();
@@ -953,12 +985,15 @@ impl Model {
                     }
                 }
             }
+            profile_add(&PROFILE_SCORES_NS, scores_started);
+            let o_started = std::time::Instant::now();
             let projected = self
                 .gpu_o_forward(li, layer, &attn_out)
                 .unwrap_or_else(|| layer.wo.matvec(&attn_out, self.threads));
             for i in 0..hidden {
                 x[i] += projected[i];
             }
+            profile_add(&PROFILE_O_NS, o_started);
 
             profile_add(&PROFILE_ATTN_NS, attn_started);
             let ffn_started = std::time::Instant::now();

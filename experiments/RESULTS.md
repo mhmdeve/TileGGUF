@@ -464,3 +464,9 @@ Gate+up uploaded as one matrix, one GPU dispatch/layer
 instead of two submits/waits. Interleaved old/new binary:
 FFN 145.6-156.9 -> 142.0-151.5 ms/token (~-5ms), total
 tok/s slightly up despite drift.
+
+## 29. Attention sub-profile + pair matvec (2026-12-18)
+
+Attention split: QKV 15.9, scores 3.3, O 12.0 ms/token.
+MatQ4 matvec now processes row pairs sharing quantized
+input loads: O 11.9-12.1 vs 12.0-13.0 interleaved.

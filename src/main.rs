@@ -748,6 +748,12 @@ fn cmd_generate(args: &[String]) {
             engine::PROFILE_FFN_NS.load(Ordering::Relaxed) as f64 / 1e6 / total,
             engine::PROFILE_HEAD_NS.load(Ordering::Relaxed) as f64 / 1e6 / total,
         );
+        eprintln!(
+            "attn sub ms/token: qkv {:.1}, scores {:.1}, o {:.1}",
+            engine::PROFILE_QKV_NS.load(Ordering::Relaxed) as f64 / 1e6 / total,
+            engine::PROFILE_SCORES_NS.load(Ordering::Relaxed) as f64 / 1e6 / total,
+            engine::PROFILE_O_NS.load(Ordering::Relaxed) as f64 / 1e6 / total,
+        );
     }
 }
 
