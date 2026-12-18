@@ -654,7 +654,7 @@ pub struct Model {
     #[cfg(target_os = "linux")]
     gpu_head: Option<usize>,
     #[cfg(target_os = "linux")]
-    gpu_ffn: Option<Vec<(usize, usize, usize)>>,
+    gpu_ffn: Option<Vec<(usize, usize, usize, usize)>>,
 }
 
 fn read_tensor_raw(path: &Path, g: &GgufFile, t: &TensorInfo) -> io::Result<Vec<u8>> {
@@ -980,17 +980,29 @@ impl Model {
     #[cfg(target_os = "linux")]
     fn gpu_ffn_forward(&self, layer: usize, h: &[f32]) -> Option<Vec<f32>> {
         let gpu = self.gpu.as_ref()?;
-        let (gate_id, up_id, down_id) = self.gpu_ffn.as_ref()?[layer];
-        let intermediate = self.ggt.as_ref()?.0.intermediate;
-        let mut g = vec![0f32; intermediate];
-        let mut u = vec![0f32; intermediate];
+        let (gate_id, up_id, down_id, gpu_neurons) = self.gpu_ffn.as_ref()?[layer];
+        let (ggt, raws) = self.ggt.as_ref()?;
+        let mut g = vec![0f32; gpu_neurons];
+        let mut u = vec![0f32; gpu_neurons];
         let mut out = vec![0f32; self.hidden];
         let mut gpu = gpu.lock().unwrap();
-        gpu.matvec(gate_id, h, &mut g).ok()?;
-        gpu.matvec(up_id, h, &mut u).ok()?;
-        // Dynamic sparsity: zero tiny activations (same threshold
-        // as CPU path); GPU still reads down weights, but the
-        // multiply-adds vanish and quality matches CPU default.
+        // Queue GPU gate+up, then compute the CPU tile share
+        // while the GPU works: unified CPU+GPU in parallel.
+        gpu.submit(0, gate_id, h).ok()?;
+        gpu.submit(1, up_id, h).ok()?;
+        let gpu_tiles = gpu_neurons / ggt.tile_neurons;
+        let cpu_out = converter::ffn_tiles_range(
+            &raws[layer],
+            h,
+            self.hidden,
+            ggt.tile_neurons,
+            gpu_tiles,
+            ggt.layers[layer].tiles as usize,
+            self.threads,
+            ggt.version,
+        );
+        gpu.wait(0, &mut g).ok()?;
+        gpu.wait(1, &mut u).ok()?;
         let skip_a: f32 = std::env::var("TILEGGUF_SKIP_A")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -1008,6 +1020,9 @@ impl Model {
             })
             .collect();
         gpu.matvec(down_id, &a, &mut out).ok()?;
+        for (o, c) in out.iter_mut().zip(&cpu_out) {
+            *o += c;
+        }
         Some(out)
     }
 
@@ -1213,7 +1228,7 @@ fn build_gpu(
 ) -> (
     Option<std::sync::Mutex<Box<crate::gpu::GpuMatvec>>>,
     Option<usize>,
-    Option<Vec<(usize, usize, usize)>>,
+    Option<Vec<(usize, usize, usize, usize)>>,
 ) {
     if !std::env::var("TILEGGUF_GPU").is_ok_and(|v| v == "1") {
         return (None, None, None);
@@ -1242,15 +1257,25 @@ fn build_gpu(
     }
     let mut ffn_ids = None;
     if want_ffn {
+        // Unified split: GPU computes the first fraction of
+        // neuron tiles, CPU the rest, in parallel.
+        let split: f32 = std::env::var("TILEGGUF_GPU_SPLIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.85);
+        eprintln!("GPU/CPU FFN split: GPU {split:.2}");
         let (file, raws) = ggt.as_ref().unwrap();
         let row_bytes = hidden / 32 * 18;
         let mut ids = Vec::with_capacity(layer_count);
         let mut ok = true;
         for (li, raw) in raws.iter().enumerate() {
+            let tiles = file.layers[li].tiles as usize;
+            let gpu_tiles = ((tiles as f32 * split).round() as usize).min(tiles);
+            let gpu_neurons = (gpu_tiles * file.tile_neurons).min(intermediate);
             // Gate/up rows in sorted-neuron order from tiles.
             let extract = |section: usize| -> MatQ4 {
-                let mut data = vec![0u8; intermediate * row_bytes];
-                for neuron in 0..intermediate {
+                let mut data = vec![0u8; gpu_neurons * row_bytes];
+                for neuron in 0..gpu_neurons {
                     let tile = neuron / file.tile_neurons;
                     let slot = neuron % file.tile_neurons;
                     let start = if file.version == 3 {
@@ -1266,7 +1291,7 @@ fn build_gpu(
                         .copy_from_slice(&raw[start..start + row_bytes]);
                 }
                 MatQ4 {
-                    rows: intermediate,
+                    rows: gpu_neurons,
                     cols: hidden,
                     data,
                 }
@@ -1275,8 +1300,8 @@ fn build_gpu(
             let up = extract(1);
             // Down: transpose [intermediate][hidden] neuron rows
             // into [hidden][intermediate] and requantize Q4.
-            let mut down_t = vec![0f32; hidden * intermediate];
-            for neuron in 0..intermediate {
+            let mut down_t = vec![0f32; hidden * gpu_neurons];
+            for neuron in 0..gpu_neurons {
                 let tile = neuron / file.tile_neurons;
                 let slot = neuron % file.tile_neurons;
                 let start = if file.version == 3 {
@@ -1290,11 +1315,11 @@ fn build_gpu(
                 };
                 let row = dequantize(2, &raw[start..start + row_bytes], hidden).unwrap_or_default();
                 for (h, v) in row.iter().enumerate() {
-                    down_t[h * intermediate + neuron] = *v;
+                    down_t[h * gpu_neurons + neuron] = *v;
                 }
             }
-            let down = MatQ4::from_rows(hidden, intermediate, |r| {
-                down_t[r * intermediate..(r + 1) * intermediate].to_vec()
+            let down = MatQ4::from_rows(hidden, gpu_neurons, |r| {
+                down_t[r * gpu_neurons..(r + 1) * gpu_neurons].to_vec()
             });
             let upload = |gpu: &mut crate::gpu::GpuMatvec, m: &MatQ4| {
                 let (packed, scales) = m.to_packed();
@@ -1305,7 +1330,7 @@ fn build_gpu(
                 upload(&mut gpu, &up),
                 upload(&mut gpu, &down),
             ) {
-                (Ok(a), Ok(b), Ok(c)) => ids.push((a, b, c)),
+                (Ok(a), Ok(b), Ok(c)) => ids.push((a, b, c, gpu_neurons)),
                 _ => {
                     ok = false;
                     break;

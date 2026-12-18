@@ -356,3 +356,16 @@ Bug found en route: VkPhysicalDeviceProperties limits field
 needs 8-byte alignment ([u64;63] not [u8;504]); wrong size
 let the driver write past the struct and corrupt the stack,
 segfaulting release builds only.
+
+## 17. Unified CPU+GPU split (2026-12-18, Kubuntu)
+
+GPU computes first fraction of neuron tiles (gate+up queued
+async on two slots), CPU computes remaining tiles in parallel,
+outputs summed. Interleaved 40-token generation under load:
+- CPU only: FFN 198-200 ms/token, 3.53-3.57 tok/s
+- Split 0.70 GPU: FFN 151-154, 4.69-4.82 tok/s
+- Split 0.85 GPU: FFN 139-141, 5.08-5.14 tok/s (best)
+- Split 0.92: FFN 156; split 1.0 (GPU only, async): FFN 142
+
+Combined beats either alone: FFN -30% vs CPU, total profile
+~196 vs ~280 ms/token. Default split 0.85 when TILEGGUF_GPU=1.

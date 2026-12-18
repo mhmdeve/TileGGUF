@@ -1224,15 +1224,16 @@ pub struct GpuMatvec {
     pipe_layout: Handle,
     set_layout: Handle,
     pool: Handle,
-    cmd: Handle,
-    fence: Handle,
+    cmd: [Handle; 2],
+    fence: [Handle; 2],
     xbuf: Handle,
     xptr: *mut c_void,
     xcap: usize,
-    ybuf: Handle,
-    yptr: *mut c_void,
+    ybuf: [Handle; 2],
+    yptr: [*mut c_void; 2],
     ycap: usize,
-    matrices: Vec<(Handle, Handle, usize, usize, Handle)>, // wbuf,sbuf,rows,cols,set
+    // wbuf,sbuf,rows,cols,descriptor sets per output slot
+    matrices: Vec<(Handle, Handle, usize, usize, [Handle; 2])>,
 }
 
 // SAFETY: used from one thread at a time by the engine; Vulkan
@@ -1244,7 +1245,8 @@ impl GpuMatvec {
     pub fn new(max_rows: usize, max_cols: usize, max_matrices: usize) -> Result<GpuMatvec, String> {
         let gpu = Gpu::open()?;
         let (xbuf, _xm, xptr) = gpu.make_buffer((max_cols * 4) as u64)?;
-        let (ybuf, _ym, yptr) = gpu.make_buffer((max_rows * 4) as u64)?;
+        let (ybuf0, _ym0, yptr0) = gpu.make_buffer((max_rows * 4) as u64)?;
+        let (ybuf1, _ym1, yptr1) = gpu.make_buffer((max_rows * 4) as u64)?;
         unsafe {
             let spirv: &[u8] = include_bytes!("../shaders/q4_matvec_packed.spv");
             let module_info = ShaderModuleCreateInfo {
@@ -1330,13 +1332,13 @@ impl GpuMatvec {
             )?;
             let pool_size = DescriptorPoolSize {
                 ty: STORAGE_BUFFER,
-                descriptor_count: (max_matrices * 4) as u32,
+                descriptor_count: (max_matrices * 8) as u32,
             };
             let pool_info = DescriptorPoolCreateInfo {
                 s_type: 33,
                 p_next: ptr::null(),
                 flags: 0,
-                max_sets: max_matrices as u32,
+                max_sets: (max_matrices * 2) as u32,
                 pool_size_count: 1,
                 p_pool_sizes: &pool_size,
             };
@@ -1361,11 +1363,11 @@ impl GpuMatvec {
                 p_next: ptr::null(),
                 command_pool: cmd_pool,
                 level: 0,
-                command_buffer_count: 1,
+                command_buffer_count: 2,
             };
-            let mut cmd: Handle = 0;
+            let mut cmd: [Handle; 2] = [0; 2];
             check(
-                vkAllocateCommandBuffers(gpu.device, &cmd_alloc, &mut cmd),
+                vkAllocateCommandBuffers(gpu.device, &cmd_alloc, cmd.as_mut_ptr()),
                 "command buffer",
             )?;
             let fence_info = FenceCreateInfo {
@@ -1373,11 +1375,13 @@ impl GpuMatvec {
                 p_next: ptr::null(),
                 flags: 0,
             };
-            let mut fence: Handle = 0;
-            check(
-                vkCreateFence(gpu.device, &fence_info, ptr::null(), &mut fence),
-                "fence",
-            )?;
+            let mut fence: [Handle; 2] = [0; 2];
+            for f in fence.iter_mut() {
+                check(
+                    vkCreateFence(gpu.device, &fence_info, ptr::null(), f),
+                    "fence",
+                )?;
+            }
             Ok(GpuMatvec {
                 gpu,
                 pipeline,
@@ -1389,8 +1393,8 @@ impl GpuMatvec {
                 xbuf,
                 xptr,
                 xcap: max_cols,
-                ybuf,
-                yptr,
+                ybuf: [ybuf0, ybuf1],
+                yptr: [yptr0, yptr1],
                 ycap: max_rows,
                 matrices: Vec::new(),
             })
@@ -1420,87 +1424,93 @@ impl GpuMatvec {
         unsafe {
             ptr::copy_nonoverlapping(packed.as_ptr(), wptr as *mut u8, packed.len());
             ptr::copy_nonoverlapping(scales.as_ptr(), sptr as *mut u16, scales.len());
-            let set_alloc = DescriptorSetAllocateInfo {
-                s_type: 34,
-                p_next: ptr::null(),
-                descriptor_pool: self.pool,
-                descriptor_set_count: 1,
-                p_set_layouts: &self.set_layout,
-            };
-            let mut set: Handle = 0;
-            check(
-                vkAllocateDescriptorSets(self.gpu.device, &set_alloc, &mut set),
-                "descriptor set",
-            )?;
-            let infos = [
-                DescriptorBufferInfo {
-                    buffer: wbuf,
-                    offset: 0,
-                    range: packed.len() as u64,
-                },
-                DescriptorBufferInfo {
-                    buffer: sbuf,
-                    offset: 0,
-                    range: (scales.len() * 2) as u64,
-                },
-                DescriptorBufferInfo {
-                    buffer: self.xbuf,
-                    offset: 0,
-                    range: (self.xcap * 4) as u64,
-                },
-                DescriptorBufferInfo {
-                    buffer: self.ybuf,
-                    offset: 0,
-                    range: (self.ycap * 4) as u64,
-                },
-            ];
-            let writes: Vec<WriteDescriptorSet> = (0..4)
-                .map(|i| WriteDescriptorSet {
-                    s_type: 35,
+            let mut sets: [Handle; 2] = [0; 2];
+            for (slot, set) in sets.iter_mut().enumerate() {
+                let set_alloc = DescriptorSetAllocateInfo {
+                    s_type: 34,
                     p_next: ptr::null(),
-                    dst_set: set,
-                    dst_binding: i as u32,
-                    dst_array_element: 0,
-                    descriptor_count: 1,
-                    descriptor_type: STORAGE_BUFFER,
-                    p_image_info: ptr::null(),
-                    p_buffer_info: &infos[i],
-                    p_texel_buffer_view: ptr::null(),
-                })
-                .collect();
-            vkUpdateDescriptorSets(self.gpu.device, 4, writes.as_ptr(), 0, ptr::null());
-            self.matrices.push((wbuf, sbuf, rows, cols, set));
+                    descriptor_pool: self.pool,
+                    descriptor_set_count: 1,
+                    p_set_layouts: &self.set_layout,
+                };
+                check(
+                    vkAllocateDescriptorSets(self.gpu.device, &set_alloc, set),
+                    "descriptor set",
+                )?;
+                let infos = [
+                    DescriptorBufferInfo {
+                        buffer: wbuf,
+                        offset: 0,
+                        range: packed.len() as u64,
+                    },
+                    DescriptorBufferInfo {
+                        buffer: sbuf,
+                        offset: 0,
+                        range: (scales.len() * 2) as u64,
+                    },
+                    DescriptorBufferInfo {
+                        buffer: self.xbuf,
+                        offset: 0,
+                        range: (self.xcap * 4) as u64,
+                    },
+                    DescriptorBufferInfo {
+                        buffer: self.ybuf[slot],
+                        offset: 0,
+                        range: (self.ycap * 4) as u64,
+                    },
+                ];
+                let writes: Vec<WriteDescriptorSet> = (0..4)
+                    .map(|i| WriteDescriptorSet {
+                        s_type: 35,
+                        p_next: ptr::null(),
+                        dst_set: *set,
+                        dst_binding: i as u32,
+                        dst_array_element: 0,
+                        descriptor_count: 1,
+                        descriptor_type: STORAGE_BUFFER,
+                        p_image_info: ptr::null(),
+                        p_buffer_info: &infos[i],
+                        p_texel_buffer_view: ptr::null(),
+                    })
+                    .collect();
+                vkUpdateDescriptorSets(self.gpu.device, 4, writes.as_ptr(), 0, ptr::null());
+            }
+            self.matrices.push((wbuf, sbuf, rows, cols, sets));
             Ok(self.matrices.len() - 1)
         }
     }
 
-    pub fn matvec(&mut self, id: usize, x: &[f32], y: &mut [f32]) -> Result<(), String> {
-        let (_, _, rows, cols, set) = self.matrices[id];
+    /// Queue a matvec on `slot` without waiting; input is copied
+    /// now, output read later with `wait`. Two slots let gate+up
+    /// queue back-to-back while the CPU computes its tile share.
+    pub fn submit(&mut self, slot: usize, id: usize, x: &[f32]) -> Result<(), String> {
+        let (_, _, rows, cols, sets) = self.matrices[id];
         assert_eq!(x.len(), cols);
-        assert_eq!(y.len(), rows);
+        let set = sets[slot];
+        let cmd = self.cmd[slot];
         unsafe {
             ptr::copy_nonoverlapping(x.as_ptr(), self.xptr as *mut f32, cols);
-            check(vkResetCommandBuffer(self.cmd, 0), "reset cmd")?;
+            check(vkResetCommandBuffer(cmd, 0), "reset cmd")?;
             let begin = CommandBufferBeginInfo {
                 s_type: 42,
                 p_next: ptr::null(),
                 flags: 0,
                 p_inheritance_info: ptr::null(),
             };
-            check(vkBeginCommandBuffer(self.cmd, &begin), "begin cmd")?;
-            vkCmdBindPipeline(self.cmd, 1, self.pipeline);
-            vkCmdBindDescriptorSets(self.cmd, 1, self.pipe_layout, 0, 1, &set, 0, ptr::null());
+            check(vkBeginCommandBuffer(cmd, &begin), "begin cmd")?;
+            vkCmdBindPipeline(cmd, 1, self.pipeline);
+            vkCmdBindDescriptorSets(cmd, 1, self.pipe_layout, 0, 1, &set, 0, ptr::null());
             let params = [rows as u32, cols as u32, 0u32];
             vkCmdPushConstants(
-                self.cmd,
+                cmd,
                 self.pipe_layout,
                 COMPUTE_STAGE,
                 0,
                 12,
                 params.as_ptr() as *const c_void,
             );
-            vkCmdDispatch(self.cmd, (rows as u32).div_ceil(256), 1, 1);
-            check(vkEndCommandBuffer(self.cmd), "end cmd")?;
+            vkCmdDispatch(cmd, (rows as u32).div_ceil(256), 1, 1);
+            check(vkEndCommandBuffer(cmd), "end cmd")?;
             let submit = SubmitInfo {
                 s_type: 4,
                 p_next: ptr::null(),
@@ -1508,21 +1518,32 @@ impl GpuMatvec {
                 p_wait_semaphores: ptr::null(),
                 p_wait_dst_stage_mask: ptr::null(),
                 command_buffer_count: 1,
-                p_command_buffers: &self.cmd,
+                p_command_buffers: &cmd,
                 signal_semaphore_count: 0,
                 p_signal_semaphores: ptr::null(),
             };
-            vkResetFences(self.gpu.device, 1, &self.fence);
+            vkResetFences(self.gpu.device, 1, &self.fence[slot]);
             check(
-                vkQueueSubmit(self.gpu.queue, 1, &submit, self.fence),
+                vkQueueSubmit(self.gpu.queue, 1, &submit, self.fence[slot]),
                 "submit",
             )?;
-            check(
-                vkWaitForFences(self.gpu.device, 1, &self.fence, 1, u64::MAX),
-                "wait fence",
-            )?;
-            ptr::copy_nonoverlapping(self.yptr as *const f32, y.as_mut_ptr(), rows);
             Ok(())
         }
+    }
+
+    pub fn wait(&mut self, slot: usize, y: &mut [f32]) -> Result<(), String> {
+        unsafe {
+            check(
+                vkWaitForFences(self.gpu.device, 1, &self.fence[slot], 1, u64::MAX),
+                "wait fence",
+            )?;
+            ptr::copy_nonoverlapping(self.yptr[slot] as *const f32, y.as_mut_ptr(), y.len());
+            Ok(())
+        }
+    }
+
+    pub fn matvec(&mut self, id: usize, x: &[f32], y: &mut [f32]) -> Result<(), String> {
+        self.submit(0, id, x)?;
+        self.wait(0, y)
     }
 }

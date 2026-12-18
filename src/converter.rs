@@ -1920,14 +1920,33 @@ pub fn ffn_tiles_single(
     threads: usize,
     version: u32,
 ) -> Vec<f32> {
-    let threads = threads.max(1).min(tiles.max(1));
+    ffn_tiles_range(raw, x, hidden, tile_neurons, 0, tiles, threads, version)
+}
+
+/// FFN over a tile sub-range (CPU share of the unified split).
+#[allow(clippy::too_many_arguments)]
+pub fn ffn_tiles_range(
+    raw: &[u8],
+    x: &[f32],
+    hidden: usize,
+    tile_neurons: usize,
+    tile_start: usize,
+    tile_end: usize,
+    threads: usize,
+    version: u32,
+) -> Vec<f32> {
+    let tiles = tile_end.saturating_sub(tile_start);
+    if tiles == 0 {
+        return vec![0f32; hidden];
+    }
+    let threads = threads.max(1).min(tiles);
     let chunk = tiles.div_ceil(threads);
     let partials: Vec<std::sync::Mutex<Vec<f32>>> = (0..threads)
         .map(|_| std::sync::Mutex::new(vec![0f32; hidden]))
         .collect();
     crate::pool::parallel(threads, &|t| {
-        let start = t * chunk;
-        let end = ((t + 1) * chunk).min(tiles);
+        let start = tile_start + t * chunk;
+        let end = (tile_start + (t + 1) * chunk).min(tile_end);
         if start < end {
             *partials[t].lock().unwrap() =
                 ffn_q4_chunk(raw, x, hidden, tile_neurons, start, end, 1, version);
