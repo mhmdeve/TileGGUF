@@ -527,10 +527,13 @@ fn cmd_oracle(args: &[String]) {
 }
 
 fn cmd_run(args: &[String]) {
-    let Some(path) = args.first() else {
-        eprintln!("usage: tilegguf run <model.ggt> [--tokens 20] [--threads 0] [--keep 1.0]");
+    // One or more .ggt files; with several, repeats interleave them
+    // (A B A B ...) so machine-load drift hits both equally.
+    let paths: Vec<&String> = args.iter().take_while(|a| !a.starts_with("--")).collect();
+    if paths.is_empty() {
+        eprintln!("usage: tilegguf run <model.ggt> [other.ggt] [--tokens 20] [--threads 0] [--keep 1.0] [--repeat 1]");
         std::process::exit(2);
-    };
+    }
     let tokens = flag(args, "--tokens", 20.0) as usize;
     let mut threads = flag(args, "--threads", 0.0) as usize;
     if threads == 0 {
@@ -540,29 +543,36 @@ fn cmd_run(args: &[String]) {
     }
     let keep = flag(args, "--keep", 1.0);
     let repeat = (flag(args, "--repeat", 1.0) as usize).max(1);
-    let ggt = match converter::open_ggt(Path::new(path)) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("open failed: {e}");
-            std::process::exit(1);
-        }
-    };
-    let mut reports = Vec::new();
-    for _ in 0..repeat {
-        match converter::run_ffn(&ggt, tokens, threads, keep) {
-            Ok(r) => reports.push(r),
+    let mut models = Vec::new();
+    for path in &paths {
+        match converter::open_ggt(Path::new(path)) {
+            Ok(g) => models.push((path.to_string(), g)),
             Err(e) => {
-                eprintln!("run failed: {e}");
+                eprintln!("open failed for {path}: {e}");
                 std::process::exit(1);
             }
         }
     }
-    reports.sort_by(|a, b| a.ms_per_token.partial_cmp(&b.ms_per_token).unwrap());
-    let r = &reports[reports.len() / 2];
-    {
-        let r = r;
+    let mut all_reports: Vec<Vec<converter::RunReport>> =
+        models.iter().map(|_| Vec::new()).collect();
+    for _ in 0..repeat {
+        for (i, (_, ggt)) in models.iter().enumerate() {
+            match converter::run_ffn(ggt, tokens, threads, keep) {
+                Ok(r) => all_reports[i].push(r),
+                Err(e) => {
+                    eprintln!("run failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+    for ((path, ggt), reports) in models.iter().zip(all_reports.iter_mut()) {
+        reports.sort_by(|a, b| a.ms_per_token.partial_cmp(&b.ms_per_token).unwrap());
+        let r = &reports[reports.len() / 2];
         println!(
-            "FFN run: {} layers, {} tokens, {} threads, keep {:.0}%",
+            "{} (format v{}): {} layers, {} tokens, {} threads, keep {:.0}%",
+            path,
+            ggt.version,
             r.layers,
             r.tokens,
             r.threads,
@@ -571,7 +581,6 @@ fn cmd_run(args: &[String]) {
         println!("ms/token (FFN only) : {:.2}", r.ms_per_token);
         println!("FFN tok/s           : {:.1}", 1000.0 / r.ms_per_token);
         println!("bytes/token         : {}", fmt_bytes(r.bytes_per_token));
-        println!("Note: attention/embedding/LM head not included.");
         if repeat > 1 {
             let all: Vec<String> = reports
                 .iter()
@@ -580,4 +589,5 @@ fn cmd_run(args: &[String]) {
             println!("runs ms/token: {} (median shown above)", all.join(", "));
         }
     }
+    println!("Note: attention/embedding/LM head not included.");
 }
