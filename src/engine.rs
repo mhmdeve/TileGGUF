@@ -1093,15 +1093,14 @@ impl Model {
         let gpu = self.gpu.as_ref()?;
         let (gate_id, up_id, down_id, gpu_neurons) = self.gpu_ffn.as_ref()?[layer];
         let (ggt, raws) = self.ggt.as_ref()?;
-        let mut g = vec![0f32; gpu_neurons];
-        let mut u = vec![0f32; gpu_neurons];
+        let mut gu = vec![0f32; gpu_neurons * 2];
         let mut out = vec![0f32; self.hidden];
         let mut gpu = gpu.lock().unwrap();
         // Queue GPU gate+up, then compute the CPU tile share
         // while the GPU works: unified CPU+GPU in parallel.
         let t0 = std::time::Instant::now();
+        let _ = up_id;
         gpu.submit(0, gate_id, h).ok()?;
-        gpu.submit(1, up_id, h).ok()?;
         let t_submit = t0.elapsed();
         let gpu_tiles = gpu_neurons / ggt.tile_neurons;
         let cpu_out = converter::ffn_tiles_range(
@@ -1115,8 +1114,8 @@ impl Model {
             ggt.version,
         );
         let t_cpu = t0.elapsed();
-        gpu.wait(0, &mut g).ok()?;
-        gpu.wait(1, &mut u).ok()?;
+        gpu.wait(0, &mut gu).ok()?;
+        let (g, u) = gu.split_at(gpu_neurons);
         let t_wait = t0.elapsed();
         let skip_a: f32 = std::env::var("TILEGGUF_SKIP_A")
             .ok()
@@ -1124,7 +1123,7 @@ impl Model {
             .unwrap_or(0.03);
         let a: Vec<f32> = g
             .iter()
-            .zip(&u)
+            .zip(u)
             .map(|(gv, uv)| {
                 let act = gv / (1.0 + (-gv).exp()) * uv;
                 if act.abs() < skip_a {
@@ -1295,28 +1294,23 @@ impl Model {
         let (ggt, raws) = self.ggt.as_ref()?;
         let batch = hs.len();
         let flat: Vec<f32> = hs.iter().flat_map(|h| h.iter().copied()).collect();
-        let mut g = vec![0f32; batch * gpu_neurons];
-        let mut u = vec![0f32; batch * gpu_neurons];
+        let mut gu = vec![0f32; batch * gpu_neurons * 2];
         let mut out = vec![0f32; batch * self.hidden];
         let mut gpu = gpu.lock().unwrap();
-        gpu.matvec_batch(gate_id, &flat, &mut g, batch).ok()?;
-        gpu.matvec_batch(up_id, &flat, &mut u, batch).ok()?;
+        let _ = up_id;
+        gpu.matvec_batch(gate_id, &flat, &mut gu, batch).ok()?;
         let skip_a: f32 = std::env::var("TILEGGUF_SKIP_A")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0.03);
-        let a: Vec<f32> = g
-            .iter()
-            .zip(&u)
-            .map(|(gv, uv)| {
-                let act = gv / (1.0 + (-gv).exp()) * uv;
-                if act.abs() < skip_a {
-                    0.0
-                } else {
-                    act
-                }
-            })
-            .collect();
+        let mut a = vec![0f32; batch * gpu_neurons];
+        for t in 0..batch {
+            let (g, u) = gu[t * gpu_neurons * 2..(t + 1) * gpu_neurons * 2].split_at(gpu_neurons);
+            for i in 0..gpu_neurons {
+                let act = g[i] / (1.0 + (-g[i]).exp()) * u[i];
+                a[t * gpu_neurons + i] = if act.abs() < skip_a { 0.0 } else { act };
+            }
+        }
         gpu.matvec_batch(down_id, &a, &mut out, batch).ok()?;
         drop(gpu);
         let gpu_tiles = gpu_neurons / ggt.tile_neurons;
@@ -1858,13 +1852,18 @@ fn build_gpu(
                 let (packed, scales) = m.to_packed();
                 gpu.upload(m.rows, m.cols, &packed, &scales)
             };
-            match (
-                upload(&mut gpu, &gate),
-                upload(&mut gpu, &up),
-                upload(&mut gpu, &down),
-            ) {
-                (Ok(a), Ok(b), Ok(c)) => {
-                    ids.push((a, b, c, gpu_neurons));
+            // Gate+up as one combined matrix: one dispatch
+            // instead of two submits/waits per layer.
+            let mut combined_data = gate.data.clone();
+            combined_data.extend_from_slice(&up.data);
+            let combined = MatQ4 {
+                rows: gpu_neurons * 2,
+                cols: hidden,
+                data: combined_data,
+            };
+            match (upload(&mut gpu, &combined), upload(&mut gpu, &down)) {
+                (Ok(a), Ok(c)) => {
+                    ids.push((a, a, c, gpu_neurons));
                     down_cpu.push(down);
                 }
                 _ => {

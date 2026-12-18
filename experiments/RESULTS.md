@@ -457,3 +457,10 @@ Threads 8 best (5.77-5.91 vs 6:5.62, 4:5.13 tok/s).
 Skip-a 0.05 only ~1.5% FFN faster than 0.03, keep 0.03
 for perplexity. Fused gate+up still worse (FFN 129.6-131.7
 vs 128.0-129.5). Group 8 confirmed over 4.
+
+## 28. Combined gate+up dispatch (2026-12-18)
+
+Gate+up uploaded as one matrix, one GPU dispatch/layer
+instead of two submits/waits. Interleaved old/new binary:
+FFN 145.6-156.9 -> 142.0-151.5 ms/token (~-5ms), total
+tok/s slightly up despite drift.
