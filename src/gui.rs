@@ -9,7 +9,18 @@ use crate::bench::{run_bench, BenchConfig};
 use crate::hw::{fmt_bytes, probe};
 use crate::plan::{plan, PlanInput};
 
-pub fn serve(port: u16) -> std::io::Result<()> {
+pub fn serve(port: u16, model: Option<String>) -> std::io::Result<()> {
+    let _ = std::fs::create_dir_all(data_dir().join("models"));
+    if let Some(m) = model {
+        // CLI model: remember it and auto-load in background.
+        save_config(&[("model", &m)]);
+        let body = format!(
+            "path={}&gpu={}",
+            url_encode(&m),
+            config_get("gpu").unwrap_or_else(|| "1".into())
+        );
+        let _ = chat_load(&body);
+    }
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     println!("TileGGUF GUI: http://127.0.0.1:{port}/  (Ctrl+C to stop)");
     for stream in listener.incoming() {
@@ -68,6 +79,9 @@ fn handle(stream: &mut std::net::TcpStream) -> std::io::Result<()> {
         .to_string();
     let body_text = String::from_utf8_lossy(&buf[header_end.min(buf.len())..]).into_owned();
 
+    if path.starts_with("/api/chat/send_stream") {
+        return chat_send_stream(stream, &body_text);
+    }
     let (content_type, body) = route(&path, &body_text);
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -94,6 +108,8 @@ fn route(path: &str, body: &str) -> (&'static str, String) {
         "/api/chat/send" => ("application/json", chat_send(body)),
         "/api/chat/history" => ("application/json", chat_history()),
         "/api/chat/clear" => ("application/json", chat_clear()),
+        "/api/chat/models" => ("application/json", chat_models()),
+        "/api/chat/config" => ("application/json", chat_config(body)),
         _ => ("application/json", "{\"error\":\"not found\"}".to_string()),
     }
 }
@@ -254,242 +270,217 @@ fn bench_json(query: &str) -> String {
 const INDEX_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>TileGGUF — unified CPU/GPU/RAM/SSD</title>
+<title>TileGGUF Chat</title>
 <style>
-:root{color-scheme:dark}
+:root{color-scheme:dark;--bg:#212121;--side:#171717;--panel:#2f2f2f;--text:#ececec;--muted:#b4b4b4;--accent:#10a37f;--border:#3a3a3a}
 *{box-sizing:border-box}
-body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b0f17;color:#e6edf3}
-header{padding:20px 24px;border-bottom:1px solid #1e293b;display:flex;flex-wrap:wrap;gap:12px;align-items:baseline}
-h1{font-size:22px;margin:0} .sub{color:#94a3b8;font-size:13px}
-main{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:16px;padding:20px 24px;max-width:1400px;margin:0 auto}
-.card{background:#111827;border:1px solid #1e293b;border-radius:14px;padding:16px}
-.card h2{font-size:15px;margin:0 0 12px;color:#7dd3fc}
-.kv{display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px dashed #1e293b;font-size:13px}
-.kv b{font-weight:600}
-label{display:block;font-size:12px;color:#94a3b8;margin:10px 0 4px}
-input[type=range]{width:100%} input[type=number]{width:90px;background:#0b0f17;color:#e6edf3;border:1px solid #334155;border-radius:8px;padding:5px 8px}
-.val{color:#e6edf3;font-weight:600}
-.bar{display:flex;height:26px;border-radius:8px;overflow:hidden;margin:12px 0 6px;background:#1e293b}
-.bar div{display:flex;align-items:center;justify-content:center;font-size:11px;min-width:0;white-space:nowrap;overflow:hidden}
-.gpu{background:#0ea5e9}.ram{background:#22c55e}.ssd{background:#f59e0b;color:#111}
-.big{font-size:26px;font-weight:700}.unit{color:#94a3b8;font-size:12px}
-.row{display:flex;gap:20px;flex-wrap:wrap;margin-top:8px}
-button{background:#0ea5e9;color:#fff;border:0;border-radius:10px;padding:10px 16px;font-weight:600;cursor:pointer}
-button:disabled{opacity:.5}
-table{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:12px}
-th,td{text-align:right;padding:6px 6px;border-bottom:1px solid #1e293b}th:first-child,td:first-child{text-align:left}
-.note{font-size:12px;color:#94a3b8;margin:4px 0}
-.mode{font-size:16px;font-weight:700;color:#7dd3fc}
-.chat-wrap{display:flex;flex-direction:column;height:560px}
-#chat_msgs{flex:1;overflow-y:auto;padding:8px 2px;display:flex;flex-direction:column;gap:10px}
-.msg{max-width:85%;padding:10px 14px;border-radius:14px;font-size:14px;line-height:1.5;white-space:pre-wrap;word-break:break-word}
-.msg.user{align-self:flex-end;background:#0ea5e9;color:#fff;border-bottom-right-radius:4px}
-.msg.assistant{align-self:flex-start;background:#1e293b;border-bottom-left-radius:4px}
-.msg .meta{display:block;font-size:11px;opacity:.75;margin-top:6px}
-.chat-input{display:flex;gap:8px;margin-top:10px}
-.chat-input textarea{flex:1;background:#0b0f17;color:#e6edf3;border:1px solid #334155;border-radius:12px;padding:10px 12px;font:inherit;font-size:14px;resize:none}
-input[type=text]{background:#0b0f17;color:#e6edf3;border:1px solid #334155;border-radius:8px;padding:7px 10px}
-select{background:#0b0f17;color:#e6edf3;border:1px solid #334155;border-radius:8px;padding:6px}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:var(--bg);color:var(--text);height:100vh;display:flex;overflow:hidden}
+aside{width:280px;background:var(--side);padding:14px;display:flex;flex-direction:column;gap:12px;overflow-y:auto;flex-shrink:0}
+aside h1{font-size:17px;margin:2px 4px}
+.newchat{background:transparent;border:1px solid var(--border);color:var(--text);border-radius:10px;padding:10px;text-align:left;cursor:pointer;font-size:14px}
+.newchat:hover{background:var(--panel)}
+label{font-size:12px;color:var(--muted);display:block;margin:8px 0 4px}
+select,input[type=text],input[type=number]{width:100%;background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px;font-size:13px}
+button.primary{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:9px 14px;font-weight:600;cursor:pointer;width:100%}
+button.primary:disabled{opacity:.5}
+.note{font-size:12px;color:var(--muted);line-height:1.5;word-break:break-word}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#666;margin-right:6px}
+.dot.on{background:var(--accent)}
+main{flex:1;display:flex;flex-direction:column;min-width:0}
+.topbar{padding:12px 20px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center}
+.topbar b{font-size:15px}
+#msgs{flex:1;overflow-y:auto;padding:24px 16px}
+.thread{max-width:768px;margin:0 auto;display:flex;flex-direction:column;gap:22px}
+.row{display:flex;gap:12px}
+.avatar{width:30px;height:30px;border-radius:50%;flex-shrink:0;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700}
+.row.user{justify-content:flex-end}
+.row.user .bubble{background:var(--panel);border-radius:20px;padding:10px 16px;max-width:75%;white-space:pre-wrap;word-break:break-word;line-height:1.55;font-size:15px}
+.row.assistant .avatar{background:var(--accent);color:#fff}
+.row.assistant .bubble{flex:1;min-width:0;line-height:1.65;font-size:15px;word-break:break-word}
+.bubble p{margin:0 0 10px}
+.bubble code.inline{background:#3a3a3a;border-radius:5px;padding:1px 5px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px}
+.codeblock{background:#0d0d0d;border:1px solid var(--border);border-radius:10px;margin:10px 0;overflow:hidden}
+.codehead{display:flex;justify-content:space-between;align-items:center;background:#2a2a2a;padding:6px 12px;font-size:12px;color:var(--muted)}
+.copybtn{background:transparent;border:0;color:var(--text);cursor:pointer;font-size:12px;padding:2px 6px;border-radius:6px}
+.copybtn:hover{background:#3a3a3a}
+.codeblock pre{margin:0;padding:14px;overflow-x:auto}
+.codeblock code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13.5px;line-height:1.55;color:#e6edf3;white-space:pre}
+.meta{font-size:11px;color:var(--muted);margin-top:6px}
+.empty{text-align:center;color:var(--muted);margin-top:18vh}
+.empty h2{color:var(--text);font-size:26px;font-weight:600}
+.composer-wrap{padding:10px 16px 18px}
+.composer{max-width:768px;margin:0 auto;background:var(--panel);border:1px solid var(--border);border-radius:24px;display:flex;align-items:flex-end;padding:8px 8px 8px 18px;gap:8px}
+.composer textarea{flex:1;background:transparent;border:0;color:var(--text);font:inherit;font-size:15px;resize:none;outline:none;max-height:180px;padding:6px 0}
+.sendbtn{width:36px;height:36px;border-radius:50%;border:0;background:var(--text);color:#111;font-size:17px;cursor:pointer;flex-shrink:0}
+.sendbtn:disabled{opacity:.35}
+.disclaimer{text-align:center;font-size:11px;color:var(--muted);margin-top:8px}
+.cursor::after{content:"▋";animation:blink 1s steps(1) infinite;color:var(--muted)}
+@keyframes blink{50%{opacity:0}}
+@media(max-width:760px){aside{display:none}}
 </style></head><body>
-<header><h1>TileGGUF</h1><span class="sub">one scheduler over CPU + GPU + RAM + SSD — placement adapts to what is available, max combined power</span></header>
+<aside>
+<h1>TileGGUF</h1>
+<button class="newchat" id="new_chat">＋ New chat</button>
+<label>Model</label>
+<select id="model_pick"><option value="">— pick a discovered model —</option></select>
+<label>Or GGUF path</label>
+<input type="text" id="model_path" placeholder="/home/you/model.gguf">
+<label>Compute</label>
+<select id="gpu_sel"><option value="0">CPU only</option><option value="1">CPU + GPU</option></select>
+<button class="primary" id="load_btn">Load model</button>
+<p class="note"><span class="dot" id="status_dot"></span><span id="status">no model loaded</span></p>
+<label>Temperature</label>
+<input type="number" id="temp" value="0" min="0" max="2" step="0.1">
+<label>Max tokens</label>
+<input type="number" id="tokens" value="256" min="1" max="2048">
+<p class="note" id="data_dir"></p>
+<p class="note">Converted tiles + settings are saved in the data dir and reused — no reconverting.</p>
+</aside>
 <main>
-<section class="card" style="grid-column:1/-1"><h2>Chat</h2>
-<div class="chat-wrap">
-<div>
-<label style="margin-top:0">GGUF model path (auto-converts to tiles if needed)</label>
-<div style="display:flex;gap:8px;flex-wrap:wrap">
-<input type="text" id="chat_path" style="flex:1;min-width:260px" placeholder="/home/you/model.gguf">
-<select id="chat_gpu"><option value="1">CPU+GPU</option><option value="0">CPU only</option></select>
-<button id="chat_load">Load model</button>
-<button id="chat_clear" style="background:#334155">New chat</button>
+<div class="topbar"><b id="top_model">TileGGUF Chat</b><span class="note" id="top_status"></span></div>
+<div id="msgs"><div class="thread" id="thread">
+<div class="empty" id="empty"><h2>What can I help with?</h2><p>Pick a model on the left, load it, and start chatting.</p></div>
+</div></div>
+<div class="composer-wrap">
+<div class="composer">
+<textarea id="input" rows="1" placeholder="Message TileGGUF…"></textarea>
+<button class="sendbtn" id="send_btn" title="Send">↑</button>
 </div>
-<p class="note" id="chat_status">no model loaded</p>
+<div class="disclaimer">TileGGUF runs locally on your CPU/GPU. Enter to send, Shift+Enter for new line.</div>
 </div>
-<div id="chat_msgs"><p class="note">Load a model, then chat here. History is kept on the server.</p></div>
-<div>
-<label>Temperature <input type="number" id="chat_temp" value="0" min="0" max="2" step="0.1">
-&nbsp; Max tokens <input type="number" id="chat_tokens" value="256" min="1" max="2048"></label>
-<div class="chat-input">
-<textarea id="chat_input" rows="2" placeholder="Message… (Enter to send, Shift+Enter for new line)"></textarea>
-<button id="chat_send">Send</button>
-</div>
-</div>
-</div></section>
-<section class="card"><h2>Hardware (live probe)</h2><div id="hw">loading…</div></section>
-
-<section class="card"><h2>Unified placement planner</h2>
-<label style="margin-top:0"><input type="checkbox" id="auto_hw" checked> Auto from hardware (available RAM / free VRAM, refreshed live)</label>
-<label>Model size <span class="val" id="model_gb_v"></span> GB</label>
-<input type="range" id="model_gb" min="0.5" max="80" step="0.1" value="4.9">
-<label>KV cache <span class="val" id="kv_gb_v"></span> GB</label>
-<input type="range" id="kv_gb" min="0" max="16" step="0.25" value="1">
-<label>Free VRAM <span class="val" id="vram_gb_v"></span> GB (0 = CPU only)</label>
-<input type="range" id="vram_gb" min="0" max="48" step="0.5" value="8">
-<label>Available RAM <span class="val" id="ram_gb_v"></span> GiB</label>
-<input type="range" id="ram_gb" min="1" max="128" step="0.5" value="16">
-<label>Tile skip (FFN bytes avoided) <span class="val" id="skip_v"></span></label>
-<input type="range" id="skip" min="0" max="0.9" step="0.05" value="0.7">
-<div class="mode" id="plan_mode">—</div>
-<div class="bar"><div class="gpu" id="bar_gpu"></div><div class="ram" id="bar_ram"></div><div class="ssd" id="bar_ssd"></div></div>
-<div class="row">
-<div><div class="big" id="tok_dense">–</div><div class="unit">est. tok/s dense</div></div>
-<div><div class="big" id="tok_tile">–</div><div class="unit">est. tok/s tile-skip</div></div>
-<div><div class="big" id="share">–</div><div class="unit">GPU / CPU work share</div></div>
-</div><div id="plan_notes"></div></section>
-
-<section class="card"><h2>Built-in benchmark (synthetic FFN tiles)</h2>
-<label>Keep fraction <span class="val" id="keep_v"></span></label>
-<input type="range" id="keep" min="0.1" max="1" step="0.05" value="0.3">
-<label>Threads <input type="number" id="threads" value="4" min="1" max="64">
-&nbsp; SSD cache MB <input type="number" id="cache_mb" value="2" min="0" max="1024">
-&nbsp; IO threads (parallel SSD reads) <input type="number" id="io_threads" value="4" min="1" max="64"></label>
-<p><button id="run_bench">Run benchmark</button> <span class="note" id="bench_meta"></span></p>
-<table><thead><tr><th>mode</th><th>ms/token</th><th>tok/s</th><th>bytes/token</th><th>SSD IO/token</th><th>rel. error</th></tr></thead>
-<tbody id="bench_rows"><tr><td colspan="6" class="note">not run yet</td></tr></tbody></table>
-<p class="note">Synthetic power-law FFN, Q4_0 tiles. Structure/kernel proof only — real quality needs a real GGUF perplexity test.</p>
-</section>
-<section class="card" style="grid-column:1/-1"><h2>Convert GGUF to tiles</h2>
-<label>Input .gguf path <input type="text" id="conv_in" size="52" placeholder="/home/you/Downloads/model.gguf"></label>
-<label>Output .ggt path <input type="text" id="conv_out" size="52" placeholder="model.ggt">
-&nbsp; Tile <input type="number" id="conv_tile" value="128" min="1" max="1024"></label>
-<p><button id="conv_btn">Convert</button> <span id="conv_msg" class="note">idle</span></p>
-<div style="background:#1b2740;border-radius:8px;height:16px;overflow:hidden">
-<div id="conv_bar" style="background:#38bdf8;height:100%;width:0%;transition:width .3s"></div></div>
-<p class="note" id="conv_pct">0%</p></section>
 </main>
 <script>
 const $=id=>document.getElementById(id);
-const fmtB=n=>n>=1e9?(n/1e9).toFixed(2)+' GB':n>=1e6?(n/1e6).toFixed(1)+' MB':n>=1e3?(n/1e3).toFixed(1)+' KB':n+' B';
-async function loadHw(){
-  const h=await (await fetch('/api/probe')).json();
-  let rows=[['CPU',h.cpu_name],
-    ['Cores',h.cpu_physical_cores+' physical / '+h.cpu_threads+' threads'],
-    ['SIMD',h.simd.join(', ')],
-    ['RAM total',h.ram_total_h],['RAM available',h.ram_available_h],
-    ['Storage free',h.storage_free_h]];
-  if(h.gpus.length) h.gpus.forEach(g=>rows.push(['GPU',
-    g.name+(g.vram_free>0?' · free '+g.vram_free_h:' · VRAM unknown, set slider manually')]));
-  else rows.push(['GPU','none detected (planner can simulate one)']);
-  $('hw').innerHTML=rows.map(r=>`<div class="kv"><span>${r[0]}</span><b>${r[1]}</b></div>`).join('');
-  if($('auto_hw').checked){
-    // Auto-fill planner + benchmark from live available hardware.
-    $('ram_gb').value=Math.max(1,Math.round(h.ram_available/1073741824*2)/2);
-    const vramFree=h.gpus.reduce((sum,g)=>sum+g.vram_free,0);
-    $('vram_gb').value=Math.round(vramFree/1e9*2)/2;
-    $('threads').value=h.cpu_threads;
-    loadPlan();
-  }
-}
-function syncLabels(){
-  for(const id of ['model_gb','kv_gb','vram_gb','ram_gb']) $(id+'_v').textContent=$(id).value;
-  $('skip_v').textContent=Math.round($('skip').value*100)+'%';
-  $('keep_v').textContent=Math.round($('keep').value*100)+'%';
-}
-let planTimer;
-async function loadPlan(){
-  syncLabels();
-  const q=new URLSearchParams({model_gb:$('model_gb').value,kv_gb:$('kv_gb').value,
-    vram_gb:$('vram_gb').value,ram_gb:$('ram_gb').value,skip:$('skip').value});
-  const p=await (await fetch('/api/plan?'+q)).json();
-  $('plan_mode').textContent=p.mode;
-  const total=Math.max(1,p.gpu_bytes+p.ram_bytes+p.ssd_bytes);
-  const set=(id,bytes,label)=>{const el=$(id);el.style.width=(bytes/total*100)+'%';
-    el.textContent=bytes>0?label+' '+fmtB(bytes):'';};
-  set('bar_gpu',p.gpu_bytes,'GPU');set('bar_ram',p.ram_bytes,'RAM');set('bar_ssd',p.ssd_bytes,'SSD');
-  $('tok_dense').textContent=p.tok_s_dense.toFixed(1);
-  $('tok_tile').textContent=p.tok_s_tile.toFixed(1);
-  $('share').textContent=Math.round(p.gpu_share*100)+'% / '+Math.round(p.cpu_share*100)+'%';
-  $('plan_notes').innerHTML=p.notes.map(n=>`<p class="note">• ${n}</p>`).join('');
-}
-for(const id of ['model_gb','kv_gb','vram_gb','ram_gb','skip'])
-  $(id).addEventListener('input',()=>{
-    if(id==='ram_gb'||id==='vram_gb') $('auto_hw').checked=false; // manual override
-    clearTimeout(planTimer);planTimer=setTimeout(loadPlan,120);});
-$('auto_hw').addEventListener('change',loadHw);
-$('keep').addEventListener('input',syncLabels);
-$('run_bench').addEventListener('click',async()=>{
-  const btn=$('run_bench');btn.disabled=true;btn.textContent='running…';
-  try{
-    const q=new URLSearchParams({keep:$('keep').value,threads:$('threads').value,cache_mb:$('cache_mb').value,io_threads:$('io_threads').value});
-    const b=await (await fetch('/api/bench?'+q)).json();
-    $('bench_meta').textContent=`${b.tiles} tiles · model ${b.model_h} · RAM pinned: ${b.pinned_ram}`;
-    $('bench_rows').innerHTML=b.rows.map(r=>`<tr><td>${r.mode}</td><td>${r.ms_per_token.toFixed(2)}</td>
-      <td>${r.tok_s.toFixed(1)}</td><td>${fmtB(r.bytes_per_token)}</td>
-      <td>${fmtB(r.io_bytes_per_token)}</td><td>${r.rel_error.toFixed(4)}</td></tr>`).join('');
-  }finally{btn.disabled=false;btn.textContent='Run benchmark';}
-});
-$('conv_btn').addEventListener('click',async()=>{
-  const q=new URLSearchParams({input:$('conv_in').value,output:$('conv_out').value,tile:$('conv_tile').value});
-  const r=await (await fetch('/api/convert/start?'+q)).json();
-  $('conv_msg').textContent=r.error||'converting…';
-});
-async function pollConvert(){
-  try{
-    const s=await (await fetch('/api/convert/status')).json();
-    $('conv_bar').style.width=s.percent+'%';
-    $('conv_pct').textContent=s.percent+'%'+(s.total_layers?' · layer '+s.done_layers+'/'+s.total_layers:'');
-    $('conv_msg').textContent=s.message;
-    $('conv_btn').disabled=s.running;
-  }catch(e){}
-}
-setInterval(pollConvert,500);pollConvert();
-loadHw();setInterval(loadHw,5000); // live available RAM/VRAM refresh
-
 const escHtml=t=>t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-function renderHistory(hist){
-  const box=$('chat_msgs');
-  if(!hist.length){box.innerHTML='<p class="note">Load a model, then chat here. History is kept on the server.</p>';return;}
-  box.innerHTML=hist.map(m=>`<div class="msg ${m.role}">${escHtml(m.text)}</div>`).join('');
-  box.scrollTop=box.scrollHeight;
+// Markdown-lite: fenced code blocks with copy, inline code, bold, paragraphs.
+function renderMd(text){
+  const parts=text.split(/```(\w*)\n?/);
+  let html='';
+  for(let i=0;i<parts.length;i++){
+    if(i%3===0){ html+=renderText(parts[i]); }
+    else if(i%3===1){
+      const lang=parts[i]||'code'; const code=parts[i+1]||'';
+      html+=`<div class="codeblock"><div class="codehead"><span>${escHtml(lang)}</span><button class="copybtn" onclick="copyCode(this)">Copy code</button></div><pre><code>${escHtml(code.replace(/\n$/,''))}</code></pre></div>`;
+      i++;
+    }
+  }
+  return html;
 }
-async function chatStatus(){
+function renderText(t){
+  if(!t.trim()) return '';
+  return t.split(/\n{2,}/).map(p=>'<p>'+escHtml(p)
+    .replace(/`([^`]+)`/g,'<code class="inline">$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g,'<b>$1</b>')
+    .replace(/\n/g,'<br>')+'</p>').join('');
+}
+window.copyCode=btn=>{
+  const code=btn.closest('.codeblock').querySelector('code').innerText;
+  navigator.clipboard.writeText(code).then(()=>{btn.textContent='Copied!';setTimeout(()=>btn.textContent='Copy code',1500);});
+};
+function addMsg(role,text,meta){
+  $('empty')?.remove();
+  const row=document.createElement('div');row.className='row '+role;
+  if(role==='assistant') row.innerHTML='<div class="avatar">T</div><div class="bubble"></div>';
+  else row.innerHTML='<div class="bubble"></div>';
+  const bubble=row.querySelector('.bubble');
+  if(role==='assistant') bubble.innerHTML=renderMd(text);
+  else bubble.textContent=text;
+  if(meta){const m=document.createElement('div');m.className='meta';m.textContent=meta;bubble.appendChild(m);}
+  $('thread').appendChild(row);
+  $('msgs').scrollTop=$('msgs').scrollHeight;
+  return bubble;
+}
+function renderHistory(hist){
+  $('thread').innerHTML='';
+  if(!hist.length){$('thread').innerHTML='<div class="empty" id="empty"><h2>What can I help with?</h2><p>Pick a model on the left, load it, and start chatting.</p></div>';return;}
+  hist.forEach(m=>addMsg(m.role,m.text));
+}
+async function refreshStatus(){
   try{
     const s=await (await fetch('/api/chat/status')).json();
-    $('chat_status').textContent=(s.loaded?'● '+s.model+' — ':'')+s.message;
-    $('chat_load').disabled=s.loading;
-    $('chat_load').textContent=s.loading?'Loading…':'Load model';
+    $('status').textContent=s.message;
+    $('status_dot').className='dot'+(s.loaded?' on':'');
+    $('top_model').textContent=s.loaded?s.model:'TileGGUF Chat';
+    $('top_status').textContent=s.loading?'loading…':(s.loaded?'ready':'');
+    $('load_btn').disabled=s.loading;
+    $('load_btn').textContent=s.loading?'Loading…':'Load model';
   }catch(e){}
 }
-$('chat_load').addEventListener('click',async()=>{
-  const body=new URLSearchParams({path:$('chat_path').value,gpu:$('chat_gpu').value});
-  const r=await (await fetch('/api/chat/load',{method:'POST',body})).json();
-  if(r.error) $('chat_status').textContent=r.error;
-  chatStatus();
-});
-$('chat_clear').addEventListener('click',async()=>{
-  await fetch('/api/chat/clear',{method:'POST'});
-  renderHistory([]);
-});
-async function sendChat(){
-  const text=$('chat_input').value.trim();
-  if(!text) return;
-  $('chat_input').value='';
-  const box=$('chat_msgs');
-  if(box.querySelector('.note')) box.innerHTML='';
-  box.innerHTML+=`<div class="msg user">${escHtml(text)}</div>`;
-  box.innerHTML+='<div class="msg assistant" id="chat_typing">thinking…</div>';
-  box.scrollTop=box.scrollHeight;
-  $('chat_send').disabled=true;
+async function loadModels(){
   try{
-    const body=new URLSearchParams({message:text,temp:$('chat_temp').value,tokens:$('chat_tokens').value});
-    const r=await (await fetch('/api/chat/send',{method:'POST',body})).json();
-    if(r.error){$('chat_typing').textContent='Error: '+r.error;}
-    else{
-      renderHistory(r.history);
-      const last=box.lastElementChild;
-      if(last) last.innerHTML+=`<span class="meta">${r.tokens} tokens · ${r.tok_s.toFixed(1)} tok/s</span>`;
-      box.scrollTop=box.scrollHeight;
-    }
-  }catch(e){const t=$('chat_typing');if(t)t.textContent='Error: '+e;}
-  $('chat_send').disabled=false;
-  $('chat_input').focus();
+    const r=await (await fetch('/api/chat/models')).json();
+    const sel=$('model_pick');
+    sel.innerHTML='<option value="">— pick a discovered model —</option>'+
+      r.models.map(m=>`<option value="${escHtml(m.path)}">${escHtml(m.name)} (${m.size_h})</option>`).join('');
+    if(r.last_model){$('model_path').value=r.last_model;sel.value=r.last_model;}
+    $('gpu_sel').value=r.gpu;$('temp').value=r.temp;$('tokens').value=r.tokens;
+    $('data_dir').textContent='Data dir: '+r.data_dir;
+  }catch(e){}
 }
-$('chat_send').addEventListener('click',sendChat);
-$('chat_input').addEventListener('keydown',e=>{
-  if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendChat();}
+$('model_pick').addEventListener('change',e=>{if(e.target.value)$('model_path').value=e.target.value;});
+$('load_btn').addEventListener('click',async()=>{
+  const path=$('model_path').value.trim();if(!path)return;
+  const body=new URLSearchParams({path,gpu:$('gpu_sel').value});
+  const r=await (await fetch('/api/chat/load',{method:'POST',body})).json();
+  if(r.error)$('status').textContent=r.error;
+  refreshStatus();
 });
-(async()=>{chatStatus();setInterval(chatStatus,1000);
-  try{const h=await (await fetch('/api/chat/history')).json();renderHistory(h.history);}catch(e){}
+$('new_chat').addEventListener('click',async()=>{
+  await fetch('/api/chat/clear',{method:'POST'});renderHistory([]);
+});
+for(const id of ['temp','tokens','gpu_sel']){
+  $(id).addEventListener('change',()=>{
+    const body=new URLSearchParams({temp:$('temp').value,tokens:$('tokens').value,gpu:$('gpu_sel').value});
+    fetch('/api/chat/config',{method:'POST',body});
+  });
+}
+let sending=false;
+async function send(){
+  const text=$('input').value.trim();
+  if(!text||sending)return;
+  sending=true;$('send_btn').disabled=true;
+  $('input').value='';$('input').style.height='auto';
+  addMsg('user',text);
+  const bubble=addMsg('assistant','');
+  bubble.classList.add('cursor');
+  let acc='';
+  try{
+    const body=new URLSearchParams({message:text,temp:$('temp').value,tokens:$('tokens').value});
+    const resp=await fetch('/api/chat/send_stream',{method:'POST',body});
+    const reader=resp.body.getReader();const dec=new TextDecoder();let buf='';
+    while(true){
+      const {done,value}=await reader.read();if(done)break;
+      buf+=dec.decode(value,{stream:true});
+      let idx;
+      while((idx=buf.indexOf('\n'))>=0){
+        const line=buf.slice(0,idx);buf=buf.slice(idx+1);
+        if(!line.trim())continue;
+        const j=JSON.parse(line);
+        if(j.delta){acc+=j.delta;bubble.innerHTML=renderMd(acc);$('msgs').scrollTop=$('msgs').scrollHeight;}
+        if(j.error){acc='Error: '+j.error;bubble.innerHTML=renderMd(acc);}
+        if(j.done){
+          bubble.innerHTML=renderMd(j.reply||acc);
+          const m=document.createElement('div');m.className='meta';
+          m.textContent=j.tokens+' tokens · '+j.tok_s.toFixed(1)+' tok/s';
+          bubble.appendChild(m);
+        }
+      }
+    }
+  }catch(e){bubble.textContent='Error: '+e;}
+  bubble.classList.remove('cursor');
+  sending=false;$('send_btn').disabled=false;$('input').focus();
+  $('msgs').scrollTop=$('msgs').scrollHeight;
+}
+$('send_btn').addEventListener('click',send);
+$('input').addEventListener('keydown',e=>{
+  if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}
+});
+$('input').addEventListener('input',e=>{
+  e.target.style.height='auto';
+  e.target.style.height=Math.min(180,e.target.scrollHeight)+'px';
+});
+(async()=>{await loadModels();refreshStatus();setInterval(refreshStatus,1000);
+  try{const h=await (await fetch('/api/chat/history')).json();if(h.history.length)renderHistory(h.history);}catch(e){}
 })();
 </script></body></html>"#;
 
@@ -671,7 +662,9 @@ fn chat_load(body: &str) -> String {
     }
     std::thread::spawn(move || {
         let gguf = std::path::PathBuf::from(&path);
-        let ggt = gguf.with_extension("ggt");
+        // Converted tiles cached in save dir, reused across runs.
+        let ggt = cached_ggt_path(&gguf);
+        save_config(&[("model", &path), ("gpu", &gpu)]);
         let fail = |msg: String| {
             let mut st = chat_state().lock().unwrap();
             st.loading = false;
@@ -683,13 +676,11 @@ fn chat_load(body: &str) -> String {
             return;
         }
         // Auto-convert to tiles if .ggt missing or older than .gguf.
-        let need_convert = match (std::fs::metadata(&gguf), std::fs::metadata(&ggt)) {
-            (Ok(g), Ok(t)) => match (g.modified(), t.modified()) {
-                (Ok(gm), Ok(tm)) => gm > tm,
-                _ => false,
-            },
-            _ => true,
-        };
+        let fingerprint = source_fingerprint(&gguf);
+        let need_convert = !ggt.exists()
+            || config_get(&format!("fp:{}", ggt.display()))
+                .map(|v| v != fingerprint)
+                .unwrap_or(true);
         if need_convert {
             {
                 let mut st = chat_state().lock().unwrap();
@@ -703,6 +694,7 @@ fn chat_load(body: &str) -> String {
                 fail(format!("convert failed: {e}"));
                 return;
             }
+            save_config(&[(&format!("fp:{}", ggt.display()), &fingerprint)]);
         }
         {
             let mut st = chat_state().lock().unwrap();
@@ -836,4 +828,323 @@ fn chat_send(body: &str) -> String {
         tok_s,
         history_json(&st.history)
     )
+}
+
+// ---- Save dir, config, model discovery ----
+
+fn data_dir() -> std::path::PathBuf {
+    if let Ok(d) = std::env::var("TILEGGUF_HOME") {
+        return std::path::PathBuf::from(d);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    std::path::PathBuf::from(home).join(".tilegguf")
+}
+
+fn config_path() -> std::path::PathBuf {
+    data_dir().join("config.json")
+}
+
+/// Tiny key=value config stored as JSON-ish lines in config.json
+/// (no external deps; values escaped with esc()).
+fn config_get(key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(config_path()).ok()?;
+    let needle = format!("\"{}\":\"", esc(key));
+    let start = text.find(&needle)? + needle.len();
+    let mut out = String::new();
+    let mut chars = text[start..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+                None => break,
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+fn save_config(pairs: &[(&str, &str)]) {
+    let _ = std::fs::create_dir_all(data_dir());
+    // Merge with existing keys we know about by re-reading raw.
+    let mut entries: Vec<(String, String)> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(config_path()) {
+        // Parse "key":"value" pairs simply.
+        let mut rest = text.as_str();
+        while let Some(q1) = rest.find('"') {
+            let Some(q2) = rest[q1 + 1..].find('"') else {
+                break;
+            };
+            let key = &rest[q1 + 1..q1 + 1 + q2];
+            let after = &rest[q1 + 1 + q2 + 1..];
+            let Some(colon) = after.find(':') else { break };
+            let after = &after[colon + 1..];
+            let Some(v1) = after.find('"') else { break };
+            // value with escapes
+            let mut val = String::new();
+            let mut chars = after[v1 + 1..].chars();
+            let mut consumed = 0usize;
+            while let Some(c) = chars.next() {
+                consumed += c.len_utf8();
+                match c {
+                    '"' => break,
+                    '\\' => {
+                        if let Some(n) = chars.next() {
+                            consumed += n.len_utf8();
+                            val.push(match n {
+                                'n' => '\n',
+                                'r' => '\r',
+                                't' => '\t',
+                                o => o,
+                            });
+                        }
+                    }
+                    c => val.push(c),
+                }
+            }
+            entries.push((key.to_string(), val));
+            rest = &after[v1 + 1 + consumed..];
+        }
+    }
+    for (k, v) in pairs {
+        entries.retain(|(ek, _)| ek != k);
+        entries.push((k.to_string(), v.to_string()));
+    }
+    let body = entries
+        .iter()
+        .map(|(k, v)| format!("\"{}\":\"{}\"", esc(k), esc(v)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let _ = std::fs::write(config_path(), format!("{{{body}}}"));
+}
+
+fn source_fingerprint(gguf: &std::path::Path) -> String {
+    match std::fs::metadata(gguf) {
+        Ok(m) => {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            format!("{}:{}", m.len(), mtime)
+        }
+        Err(_) => "missing".into(),
+    }
+}
+
+fn cached_ggt_path(gguf: &std::path::Path) -> std::path::PathBuf {
+    let stem = gguf
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "model".into());
+    // Short hash of full path so same-named models don't clash.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in gguf.to_string_lossy().bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let dir = data_dir().join("models");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(format!("{stem}-{hash:08x}.ggt"))
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'/' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Discover .gguf files in common places for the model picker.
+fn chat_models() -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut dirs = vec![
+        std::path::PathBuf::from("."),
+        std::path::PathBuf::from(&home),
+        std::path::PathBuf::from(&home).join("Downloads"),
+        std::path::PathBuf::from(&home).join("models"),
+        std::path::PathBuf::from(&home).join("TileGGUF"),
+        data_dir().join("models"),
+    ];
+    if let Some(last) = config_get("model") {
+        if let Some(parent) = std::path::Path::new(&last).parent() {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    let mut found: Vec<(String, u64)> = Vec::new();
+    for dir in dirs {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|e| e == "gguf") {
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    let p = path.to_string_lossy().into_owned();
+                    if !found.iter().any(|(f, _)| f == &p) {
+                        found.push((p, size));
+                    }
+                }
+            }
+        }
+    }
+    found.sort();
+    let items: Vec<String> = found
+        .iter()
+        .map(|(p, size)| {
+            format!(
+                "{{\"path\":\"{}\",\"name\":\"{}\",\"size_h\":\"{}\"}}",
+                esc(p),
+                esc(std::path::Path::new(p)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+                    .as_str()),
+                fmt_bytes(*size)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"models\":[{}],\"last_model\":\"{}\",\"gpu\":\"{}\",\"temp\":\"{}\",\"tokens\":\"{}\",\"data_dir\":\"{}\"}}",
+        items.join(","),
+        esc(&config_get("model").unwrap_or_default()),
+        esc(&config_get("gpu").unwrap_or_else(|| "1".into())),
+        esc(&config_get("temp").unwrap_or_else(|| "0".into())),
+        esc(&config_get("tokens").unwrap_or_else(|| "256".into())),
+        esc(&data_dir().to_string_lossy())
+    )
+}
+
+fn chat_config(body: &str) -> String {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for key in ["temp", "tokens", "gpu", "model"] {
+        let v = param_str(body, key);
+        if !v.is_empty() {
+            pairs.push((key.to_string(), v));
+        }
+    }
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    if !refs.is_empty() {
+        save_config(&refs);
+    }
+    "{\"ok\":true}".into()
+}
+
+/// Streaming chat: chunked HTTP, one JSON line per token chunk
+/// ({"delta":"..."}), final line {"done":true,...}.
+fn chat_send_stream(stream: &mut std::net::TcpStream, body: &str) -> std::io::Result<()> {
+    let message = param_str(body, "message");
+    let temperature = param(body, "temp", 0.0) as f32;
+    let max_tokens = (param(body, "tokens", 256.0) as usize).clamp(1, 2048);
+    stream.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+    )?;
+    let send_chunk = |stream: &mut std::net::TcpStream, text: &str| {
+        let _ = write!(stream, "{:x}\r\n{text}\r\n", text.len());
+        let _ = stream.flush();
+    };
+    if message.trim().is_empty() {
+        send_chunk(stream, "{\"error\":\"empty message\"}\n");
+        send_chunk(stream, "");
+        return Ok(());
+    }
+    let history = {
+        let mut st = chat_state().lock().unwrap();
+        if !st.loaded {
+            drop(st);
+            send_chunk(stream, "{\"error\":\"no model loaded\"}\n");
+            send_chunk(stream, "");
+            return Ok(());
+        }
+        st.history.push(("user".into(), message));
+        st.history.clone()
+    };
+    let guard = chat_model().lock().unwrap();
+    let model = match guard.as_ref() {
+        Some(m) => m,
+        None => {
+            send_chunk(stream, "{\"error\":\"no model loaded\"}\n");
+            send_chunk(stream, "");
+            return Ok(());
+        }
+    };
+    let mut ids = Vec::new();
+    if let Some(im_start) = model.tokenizer.special_id("<|im_start|>") {
+        let im_end = model.tokenizer.special_id("<|im_end|>");
+        for (role, text) in &history {
+            ids.push(im_start);
+            ids.extend(model.tokenizer.encode(&format!("{role}\n{text}")));
+            if let Some(end) = im_end {
+                ids.push(end);
+            }
+            ids.extend(model.tokenizer.encode("\n"));
+        }
+        ids.push(im_start);
+        ids.extend(model.tokenizer.encode("assistant\n"));
+    } else {
+        let text = history
+            .iter()
+            .map(|(r, t)| format!("{r}: {t}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        ids = model.tokenizer.encode(&format!("{text}\nassistant:"));
+    }
+    let started = std::time::Instant::now();
+    let mut prev_text = String::new();
+    let mut generated_ids: Vec<u32> = Vec::new();
+    // Stream deltas: decode cumulative ids, send the new suffix.
+    let stream_ptr = stream as *mut std::net::TcpStream;
+    let generated = model.generate(&ids, max_tokens, temperature, |token| {
+        generated_ids.push(token);
+        let text = model.tokenizer.decode(&generated_ids);
+        if text.len() > prev_text.len() && text.starts_with(&prev_text) {
+            let delta = &text[prev_text.len()..];
+            if !delta.contains("<|im_end|>") {
+                let line = format!("{{\"delta\":\"{}\"}}\n", esc(delta));
+                // SAFETY: single-threaded use during generate.
+                let s = unsafe { &mut *stream_ptr };
+                let _ = write!(s, "{:x}\r\n{line}\r\n", line.len());
+                let _ = s.flush();
+            }
+            prev_text = text;
+        }
+    });
+    let elapsed = started.elapsed().as_secs_f64();
+    let reply = model
+        .tokenizer
+        .decode(&generated)
+        .replace("<|im_end|>", "")
+        .trim()
+        .to_string();
+    drop(guard);
+    let tok_s = if elapsed > 0.0 {
+        generated.len() as f64 / elapsed
+    } else {
+        0.0
+    };
+    let mut st = chat_state().lock().unwrap();
+    st.history.push(("assistant".into(), reply.clone()));
+    let final_line = format!(
+        "{{\"done\":true,\"reply\":\"{}\",\"tokens\":{},\"tok_s\":{:.2},\"history\":{}}}\n",
+        esc(&reply),
+        generated.len(),
+        tok_s,
+        history_json(&st.history)
+    );
+    drop(st);
+    send_chunk(stream, &final_line);
+    send_chunk(stream, "");
+    Ok(())
 }

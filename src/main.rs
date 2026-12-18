@@ -9,7 +9,7 @@
 //!   tilegguf inspect <model.gguf>    real GGUF tensor/role sizes
 //!   tilegguf plan [options]          unified placement + tok/s estimate
 //!   tilegguf bench [options]         built-in benchmark tool
-//!   tilegguf gui [--port 8787]       localhost browser GUI
+//!   tilegguf gui [--port 8787] [--model model.gguf]       localhost browser GUI
 //!   tilegguf demo                    probe + example plans + quick bench
 
 mod bench;
@@ -45,7 +45,13 @@ fn main() {
         "gpu-bench" => cmd_gpu_bench(rest),
         "gui" => {
             let port = flag(rest, "--port", 8787.0) as u16;
-            if let Err(e) = gui::serve(port) {
+            let model = rest
+                .iter()
+                .position(|a| a == "--model")
+                .and_then(|i| rest.get(i + 1))
+                .cloned()
+                .or_else(|| rest.iter().find(|a| a.ends_with(".gguf")).cloned());
+            if let Err(e) = gui::serve(port, model) {
                 eprintln!("GUI failed: {e}");
                 std::process::exit(1);
             }
