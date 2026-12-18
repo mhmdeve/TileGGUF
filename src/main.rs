@@ -609,6 +609,36 @@ fn cmd_run(args: &[String]) {
 }
 
 fn cmd_generate(args: &[String]) {
+    // Pin model pages in RAM (no paging/TLB churn) on request.
+    if std::env::var("TILEGGUF_MLOCK").is_ok_and(|v| v == "1") {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            extern "C" {
+                fn mlockall(flags: i32) -> i32;
+            }
+            // RLIMIT_MEMLOCK is often 8MB; mlockall(FUTURE)
+            // then kills allocations. Only pin when the limit
+            // can hold the model.
+            let limit_ok = std::fs::read_to_string("/proc/self/limits")
+                .map(|t| {
+                    t.lines()
+                        .find(|l| l.starts_with("Max locked memory"))
+                        .and_then(|l| l.split_whitespace().nth(3))
+                        .map(|v| v == "unlimited" || v.parse::<u64>().unwrap_or(0) > 2_000_000_000)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if !limit_ok {
+                eprintln!(
+                    "mlock skipped: locked-memory limit too small; raise with: sudo prlimit --memlock=unlimited --pid $$ (or setcap cap_ipc_lock+ep on the binary)"
+                );
+            } else if mlockall(1 | 2) != 0 {
+                eprintln!("mlockall failed; continuing unpinned");
+            } else {
+                eprintln!("model pages pinned in RAM (mlockall)");
+            }
+        }
+    }
     let paths: Vec<&String> = args.iter().take_while(|a| !a.starts_with("--")).collect();
     if paths.is_empty() {
         eprintln!("usage: tilegguf generate <model.gguf> [model.ggt] --prompt \"text\" [--tokens 64] [--chat]");

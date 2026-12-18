@@ -415,3 +415,10 @@ CPU helping down rows (40/60%) made FFN worse (231-234 vs
 227 ms/token): shared RAM bandwidth contention. Opt-in
 TILEGGUF_GPU_DOWN_CPU, default 0. TILEGGUF_PROFILE_FFN=1
 prints the sub-profile.
+
+## 23. mlock RAM pinning blocked by limit (2026-12-18)
+
+TILEGGUF_MLOCK=1: RLIMIT_MEMLOCK hard limit 8MB on the
+Kubuntu machine, mlockall(FUTURE) breaks allocations.
+Guarded: pin only when limit >2GB, else print the sudo
+prlimit/setcap command for the machine owner.
