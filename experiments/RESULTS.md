@@ -450,3 +450,10 @@ Interleaved clean-clock sweep: 0.85 -> 5.09-5.12 tok/s,
 0.70 -> 5.48-5.58, 0.60 -> 5.74-5.83, 0.55 -> 5.73-5.75,
 0.50 -> 5.71-5.99, 0.40 -> 5.38-5.64. Default split now
 0.55. FFN 157 -> ~130 ms/token.
+
+## 27. Clean-clock knob confirmation (2026-12-18)
+
+Threads 8 best (5.77-5.91 vs 6:5.62, 4:5.13 tok/s).
+Skip-a 0.05 only ~1.5% FFN faster than 0.03, keep 0.03
+for perplexity. Fused gate+up still worse (FFN 129.6-131.7
+vs 128.0-129.5). Group 8 confirmed over 4.
