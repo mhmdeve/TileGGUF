@@ -433,10 +433,10 @@ unsafe fn q8_row_dot_avx2(
 
 struct Layer {
     attn_norm: Vec<f32>,
-    wq: Mat,
-    wk: Mat,
-    wv: Mat,
-    wo: Mat,
+    wq: MatQ4,
+    wk: MatQ4,
+    wv: MatQ4,
+    wo: MatQ4,
     bq: Vec<f32>,
     bk: Vec<f32>,
     bv: Vec<f32>,
@@ -535,6 +535,10 @@ impl Model {
                 .ok_or_else(|| invalid(format!("unsupported type for {name}")))?;
             Ok((rows, cols, values))
         };
+        let load_mat_q4 = |name: &str| -> io::Result<MatQ4> {
+            let (rows, cols, values) = load_values(name)?;
+            Ok(MatQ4::from_f32(rows, cols, &values))
+        };
         let load_mat = |name: &str| -> io::Result<Mat> {
             let t = find(name)?;
             if t.dims.len() != 2 {
@@ -591,10 +595,10 @@ impl Model {
             };
             layers.push(Layer {
                 attn_norm: load_vec(&format!("blk.{i}.attn_norm.weight"))?,
-                wq: load_mat(&format!("blk.{i}.attn_q.weight"))?,
-                wk: load_mat(&format!("blk.{i}.attn_k.weight"))?,
-                wv: load_mat(&format!("blk.{i}.attn_v.weight"))?,
-                wo: load_mat(&format!("blk.{i}.attn_output.weight"))?,
+                wq: load_mat_q4(&format!("blk.{i}.attn_q.weight"))?,
+                wk: load_mat_q4(&format!("blk.{i}.attn_k.weight"))?,
+                wv: load_mat_q4(&format!("blk.{i}.attn_v.weight"))?,
+                wo: load_mat_q4(&format!("blk.{i}.attn_output.weight"))?,
                 bq: load_vec(&format!("blk.{i}.attn_q.bias")).unwrap_or_default(),
                 bk: load_vec(&format!("blk.{i}.attn_k.bias")).unwrap_or_default(),
                 bv: load_vec(&format!("blk.{i}.attn_v.bias")).unwrap_or_default(),
@@ -758,6 +762,7 @@ impl Model {
         &self,
         prompt_ids: &[u32],
         max_tokens: usize,
+        temperature: f32,
         mut on_token: impl FnMut(u32),
     ) -> Vec<u32> {
         let mut kv = KvCache::new(self.layers.len(), self.kv_heads * self.head_dim);
@@ -768,12 +773,16 @@ impl Model {
         let mut generated = Vec::new();
         let mut pos = prompt_ids.len();
         for _ in 0..max_tokens {
-            let next = logits
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                .map(|(i, _)| i as u32)
-                .unwrap_or(self.tokenizer.eos_id);
+            let next = if temperature > 0.0 {
+                sample_top_k(&logits, temperature, 40)
+            } else {
+                logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                    .map(|(i, _)| i as u32)
+                    .unwrap_or(self.tokenizer.eos_id)
+            };
             if next == self.tokenizer.eos_id {
                 break;
             }
@@ -815,4 +824,43 @@ impl KvCache {
         let start = t * self.kv_dim + head * head_dim;
         &self.v[layer][start..start + head_dim]
     }
+}
+
+fn sample_top_k(logits: &[f32], temperature: f32, top_k: usize) -> u32 {
+    let mut indexed: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
+    let k = top_k.min(indexed.len());
+    indexed.select_nth_unstable_by(k - 1, |a, b| b.1.partial_cmp(&a.1).unwrap());
+    indexed.truncate(k);
+    let max = indexed.iter().fold(f32::MIN, |m, (_, v)| m.max(*v));
+    let mut weights: Vec<f32> = indexed
+        .iter()
+        .map(|(_, v)| ((v - max) / temperature).exp())
+        .collect();
+    let sum: f32 = weights.iter().sum();
+    for w in weights.iter_mut() {
+        *w /= sum;
+    }
+    // xorshift rng seeded from time; sampling only.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STATE: AtomicU64 = AtomicU64::new(0);
+    let mut state = STATE.load(Ordering::Relaxed);
+    if state == 0 {
+        state = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e3779b97f4a7c15)
+            | 1;
+    }
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    STATE.store(state, Ordering::Relaxed);
+    let mut r = (state >> 11) as f64 / (1u64 << 53) as f64;
+    for (i, w) in weights.iter().enumerate() {
+        r -= *w as f64;
+        if r <= 0.0 {
+            return indexed[i].0 as u32;
+        }
+    }
+    indexed[0].0 as u32
 }

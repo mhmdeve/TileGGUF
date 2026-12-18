@@ -660,7 +660,8 @@ fn cmd_generate(args: &[String]) {
     let _ = std::io::stdout().flush();
     let gen_started = std::time::Instant::now();
     let mut count = 0usize;
-    let generated = model.generate(&ids, max_tokens, |token| {
+    let temperature = flag(args, "--temp", 0.0) as f32;
+    let generated = model.generate(&ids, max_tokens, temperature, |token| {
         count += 1;
         print!("{}", model.tokenizer.decode(&[token]));
         let _ = std::io::stdout().flush();
