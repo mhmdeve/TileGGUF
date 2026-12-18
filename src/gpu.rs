@@ -1744,7 +1744,20 @@ impl GpuMatvec {
     /// now, output read later with `wait`. Two slots let gate+up
     /// queue back-to-back while the CPU computes its tile share.
     pub fn submit(&mut self, slot: usize, id: usize, x: &[f32]) -> Result<(), String> {
-        let (_, _, rows, cols, sets, _) = self.matrices[id];
+        let (_, _, rows, _, _, _) = self.matrices[id];
+        self.submit_rows(slot, id, x, rows)
+    }
+
+    /// Submit only the first `rows` output rows (rest computed
+    /// elsewhere, e.g. CPU down-projection share).
+    pub fn submit_rows(
+        &mut self,
+        slot: usize,
+        id: usize,
+        x: &[f32],
+        rows: usize,
+    ) -> Result<(), String> {
+        let (_, _, _full_rows, cols, sets, _) = self.matrices[id];
         assert_eq!(x.len(), cols);
         let set = sets[slot];
         let cmd = self.cmd[slot];

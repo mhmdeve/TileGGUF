@@ -406,3 +406,12 @@ relative A/B is the signal.
 Greedy path: GPU matvec + argmax reduction shader, no 152k
 logits copy/scan. Interleaved: lm_head 18.8-19.0 vs 24.9
 ms/token without (-24%). TILEGGUF_ARGMAX=0 disables.
+
+## 22. FFN sub-profile + CPU down share rejected (2026-12-18)
+
+Per layer (split 0.85): submit 0.4ms, CPU share 1.85ms,
+GPU gate/up wait 2.8ms, activation 0.1ms, GPU down 2.8ms.
+CPU helping down rows (40/60%) made FFN worse (231-234 vs
+227 ms/token): shared RAM bandwidth contention. Opt-in
+TILEGGUF_GPU_DOWN_CPU, default 0. TILEGGUF_PROFILE_FFN=1
+prints the sub-profile.

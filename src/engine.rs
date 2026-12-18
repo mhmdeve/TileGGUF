@@ -670,6 +670,8 @@ pub struct Model {
     gpu_head: Option<usize>,
     #[cfg(target_os = "linux")]
     gpu_ffn: Option<Vec<(usize, usize, usize, usize)>>,
+    #[cfg(target_os = "linux")]
+    gpu_down_cpu: Option<Vec<MatQ4>>,
     // Per layer: [(matrix id, gpu rows); 4] for Q, K, V, O.
     #[cfg(target_os = "linux")]
     gpu_attn: Option<Vec<[(usize, usize); 4]>>,
@@ -821,7 +823,8 @@ impl Model {
         }
 
         #[cfg(target_os = "linux")]
-        let (gpu, gpu_head, gpu_ffn, gpu_attn) = build_gpu(&lm_head, &ggt, hidden, &layers);
+        let (gpu, gpu_head, gpu_ffn, gpu_attn, gpu_down_cpu) =
+            build_gpu(&lm_head, &ggt, hidden, &layers);
         Ok(Model {
             tokenizer: Tokenizer::from_gguf(&g),
             hidden,
@@ -842,6 +845,8 @@ impl Model {
             gpu_head,
             #[cfg(target_os = "linux")]
             gpu_ffn,
+            #[cfg(target_os = "linux")]
+            gpu_down_cpu,
             #[cfg(target_os = "linux")]
             gpu_attn,
         })
@@ -1094,8 +1099,10 @@ impl Model {
         let mut gpu = gpu.lock().unwrap();
         // Queue GPU gate+up, then compute the CPU tile share
         // while the GPU works: unified CPU+GPU in parallel.
+        let t0 = std::time::Instant::now();
         gpu.submit(0, gate_id, h).ok()?;
         gpu.submit(1, up_id, h).ok()?;
+        let t_submit = t0.elapsed();
         let gpu_tiles = gpu_neurons / ggt.tile_neurons;
         let cpu_out = converter::ffn_tiles_range(
             &raws[layer],
@@ -1107,8 +1114,10 @@ impl Model {
             self.threads,
             ggt.version,
         );
+        let t_cpu = t0.elapsed();
         gpu.wait(0, &mut g).ok()?;
         gpu.wait(1, &mut u).ok()?;
+        let t_wait = t0.elapsed();
         let skip_a: f32 = std::env::var("TILEGGUF_SKIP_A")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -1125,7 +1134,37 @@ impl Model {
                 }
             })
             .collect();
-        gpu.matvec(down_id, &a, &mut out).ok()?;
+        let t_act = t0.elapsed();
+        // CPU helps with down-projection rows while GPU runs its
+        // share: CPU was idle during GPU down.
+        let down_cpu_frac: f32 = std::env::var("TILEGGUF_GPU_DOWN_CPU")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0);
+        let hidden = out.len();
+        let gpu_rows = ((hidden as f32) * (1.0 - down_cpu_frac.clamp(0.0, 0.9))) as usize;
+        if gpu_rows < hidden {
+            if let Some(down_cpu) = self.gpu_down_cpu.as_ref().map(|v| &v[layer]) {
+                gpu.submit_rows(0, down_id, &a, gpu_rows).ok()?;
+                let tail = down_cpu.matvec_rows(&a, gpu_rows, hidden, self.threads);
+                gpu.wait(0, &mut out[..gpu_rows]).ok()?;
+                out[gpu_rows..].copy_from_slice(&tail);
+            } else {
+                gpu.matvec(down_id, &a, &mut out).ok()?;
+            }
+        } else {
+            gpu.matvec(down_id, &a, &mut out).ok()?;
+        }
+        if std::env::var("TILEGGUF_PROFILE_FFN").is_ok_and(|v| v == "1") {
+            eprintln!(
+                "ffn layer {layer}: submit {:.2}ms cpu+queue {:.2}ms wait {:.2}ms act {:.2}ms down {:.2}ms",
+                t_submit.as_secs_f64() * 1e3,
+                (t_cpu - t_submit).as_secs_f64() * 1e3,
+                (t_wait - t_cpu).as_secs_f64() * 1e3,
+                (t_act - t_wait).as_secs_f64() * 1e3,
+                (t0.elapsed() - t_act).as_secs_f64() * 1e3,
+            );
+        }
         for (o, c) in out.iter_mut().zip(&cpu_out) {
             *o += c;
         }
@@ -1645,11 +1684,12 @@ fn build_gpu(
     Option<usize>,
     Option<Vec<(usize, usize, usize, usize)>>,
     Option<Vec<[(usize, usize); 4]>>,
+    Option<Vec<MatQ4>>,
 ) {
     // Combined CPU+GPU is the default when a real GPU exists;
     // TILEGGUF_GPU=0 forces CPU only.
     if std::env::var("TILEGGUF_GPU").is_ok_and(|v| v == "0") {
-        return (None, None, None, None);
+        return (None, None, None, None, None);
     }
     let want_head = !std::env::var("TILEGGUF_GPU_HEAD").is_ok_and(|v| v == "0");
     let want_ffn = !std::env::var("TILEGGUF_GPU_FFN").is_ok_and(|v| v == "0") && ggt.is_some();
@@ -1665,7 +1705,7 @@ fn build_gpu(
         Ok(g) => g,
         Err(e) => {
             eprintln!("GPU unavailable ({e}); using CPU");
-            return (None, None, None, None);
+            return (None, None, None, None, None);
         }
     };
     eprintln!("GPU backend: {}", gpu.device_name());
@@ -1678,6 +1718,7 @@ fn build_gpu(
         }
     }
     let mut ffn_ids = None;
+    let mut down_cpu_ids = None;
     if want_ffn {
         // Unified split: GPU computes the first fraction of
         // neuron tiles, CPU the rest, in parallel.
@@ -1689,6 +1730,7 @@ fn build_gpu(
         let (file, raws) = ggt.as_ref().unwrap();
         let row_bytes = hidden / 32 * 18;
         let mut ids = Vec::with_capacity(layer_count);
+        let mut down_cpu = Vec::with_capacity(layer_count);
         let mut ok = true;
         for (li, raw) in raws.iter().enumerate() {
             let tiles = file.layers[li].tiles as usize;
@@ -1752,7 +1794,10 @@ fn build_gpu(
                 upload(&mut gpu, &up),
                 upload(&mut gpu, &down),
             ) {
-                (Ok(a), Ok(b), Ok(c)) => ids.push((a, b, c, gpu_neurons)),
+                (Ok(a), Ok(b), Ok(c)) => {
+                    ids.push((a, b, c, gpu_neurons));
+                    down_cpu.push(down);
+                }
                 _ => {
                     ok = false;
                     break;
@@ -1761,6 +1806,7 @@ fn build_gpu(
         }
         if ok {
             ffn_ids = Some(ids);
+            down_cpu_ids = Some(down_cpu);
         } else {
             eprintln!("GPU FFN upload failed; CPU FFN");
         }
@@ -1813,12 +1859,13 @@ fn build_gpu(
         }
     }
     if head_id.is_none() && ffn_ids.is_none() && attn_ids.is_none() {
-        return (None, None, None, None);
+        return (None, None, None, None, None);
     }
     (
         Some(std::sync::Mutex::new(Box::new(gpu))),
         head_id,
         ffn_ids,
         attn_ids,
+        down_cpu_ids,
     )
 }
