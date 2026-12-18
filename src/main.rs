@@ -371,7 +371,34 @@ fn cmd_convert(args: &[String]) {
     };
     let tile = flag(args, "--tile", 128.0) as usize;
     let sort = !has_flag(args, "--no-sort");
-    match converter::convert(Path::new(src), Path::new(dst), tile, sort) {
+    let started = std::time::Instant::now();
+    let mut show_progress = |done: usize, total: usize| {
+        let pct = if total == 0 { 100 } else { done * 100 / total };
+        let filled = pct * 30 / 100;
+        let bar: String = "#".repeat(filled) + &"-".repeat(30 - filled);
+        let eta = if done > 0 && done < total {
+            let per = started.elapsed().as_secs_f64() / done as f64;
+            format!(" ETA {:.0}s", per * (total - done) as f64)
+        } else {
+            String::new()
+        };
+        eprint!(
+            "\rConverting [{bar}] {pct}%  layer {done}/{total}  {:.1}s{eta}   ",
+            started.elapsed().as_secs_f64()
+        );
+        use std::io::Write;
+        let _ = std::io::stderr().flush();
+        if done == total {
+            eprintln!();
+        }
+    };
+    match converter::convert(
+        Path::new(src),
+        Path::new(dst),
+        tile,
+        sort,
+        &mut show_progress,
+    ) {
         Ok(r) => {
             println!("== Converted FFN -> tiles ==");
             println!("layers           : {}", r.layers);

@@ -40,7 +40,7 @@ Working now, in Rust with zero dependencies:
   automatically (manual slider override always available).
 - Real GGUF -> .ggt FFN tile converter (dequantizes F32/F16/BF16/
   Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K, importance-ordered tiles,
-  requant error report) plus an oracle runner measuring tile-skip
+  requant error report, live progress bar in CLI and GUI) plus an oracle runner measuring tile-skip
   error on real weights with embedding-derived inputs.
 
 Not yet: screening predictor, GPU kernel, full forward pass /

@@ -15,7 +15,11 @@ pub fn serve(port: u16) -> std::io::Result<()> {
     for stream in listener.incoming() {
         match stream {
             Ok(mut s) => {
-                let _ = handle(&mut s);
+                // Thread per connection so progress polling keeps working
+                // while a conversion/benchmark runs.
+                std::thread::spawn(move || {
+                    let _ = handle(&mut s);
+                });
             }
             Err(e) => eprintln!("accept error: {e}"),
         }
@@ -53,6 +57,8 @@ fn route(path: &str) -> (&'static str, String) {
         "/api/probe" => ("application/json", probe_json()),
         "/api/plan" => ("application/json", plan_json(query)),
         "/api/bench" => ("application/json", bench_json(query)),
+        "/api/convert/start" => ("application/json", convert_start(query)),
+        "/api/convert/status" => ("application/json", convert_status()),
         _ => ("application/json", "{\"error\":\"not found\"}".to_string()),
     }
 }
@@ -263,6 +269,14 @@ th,td{text-align:right;padding:6px 6px;border-bottom:1px solid #1e293b}th:first-
 <tbody id="bench_rows"><tr><td colspan="6" class="note">not run yet</td></tr></tbody></table>
 <p class="note">Synthetic power-law FFN, Q4_0 tiles. Structure/kernel proof only — real quality needs a real GGUF perplexity test.</p>
 </section>
+<section class="card" style="grid-column:1/-1"><h2>Convert GGUF to tiles</h2>
+<label>Input .gguf path <input type="text" id="conv_in" size="52" placeholder="/home/you/Downloads/model.gguf"></label>
+<label>Output .ggt path <input type="text" id="conv_out" size="52" placeholder="model.ggt">
+&nbsp; Tile <input type="number" id="conv_tile" value="128" min="1" max="1024"></label>
+<p><button id="conv_btn">Convert</button> <span id="conv_msg" class="note">idle</span></p>
+<div style="background:#1b2740;border-radius:8px;height:16px;overflow:hidden">
+<div id="conv_bar" style="background:#38bdf8;height:100%;width:0%;transition:width .3s"></div></div>
+<p class="note" id="conv_pct">0%</p></section>
 </main>
 <script>
 const $=id=>document.getElementById(id);
@@ -325,5 +339,150 @@ $('run_bench').addEventListener('click',async()=>{
       <td>${fmtB(r.io_bytes_per_token)}</td><td>${r.rel_error.toFixed(4)}</td></tr>`).join('');
   }finally{btn.disabled=false;btn.textContent='Run benchmark';}
 });
+$('conv_btn').addEventListener('click',async()=>{
+  const q=new URLSearchParams({input:$('conv_in').value,output:$('conv_out').value,tile:$('conv_tile').value});
+  const r=await (await fetch('/api/convert/start?'+q)).json();
+  $('conv_msg').textContent=r.error||'converting…';
+});
+async function pollConvert(){
+  try{
+    const s=await (await fetch('/api/convert/status')).json();
+    $('conv_bar').style.width=s.percent+'%';
+    $('conv_pct').textContent=s.percent+'%'+(s.total_layers?' · layer '+s.done_layers+'/'+s.total_layers:'');
+    $('conv_msg').textContent=s.message;
+    $('conv_btn').disabled=s.running;
+  }catch(e){}
+}
+setInterval(pollConvert,500);pollConvert();
 loadHw();setInterval(loadHw,5000); // live available RAM/VRAM refresh
 </script></body></html>"#;
+
+// ---- Conversion with live progress (GUI panel) ----
+
+#[derive(Clone)]
+struct ConvertState {
+    running: bool,
+    done_layers: usize,
+    total_layers: usize,
+    message: String,
+}
+
+fn convert_state() -> &'static std::sync::Mutex<ConvertState> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<ConvertState>> = std::sync::OnceLock::new();
+    STATE.get_or_init(|| {
+        std::sync::Mutex::new(ConvertState {
+            running: false,
+            done_layers: 0,
+            total_layers: 0,
+            message: "idle".into(),
+        })
+    })
+}
+
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn param_str(query: &str, key: &str) -> String {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return url_decode(v);
+            }
+        }
+    }
+    String::new()
+}
+
+fn convert_start(query: &str) -> String {
+    let input = param_str(query, "input");
+    let output = param_str(query, "output");
+    let tile = param(query, "tile", 128.0) as usize;
+    if input.is_empty() || output.is_empty() {
+        return "{\"error\":\"input and output paths required\"}".into();
+    }
+    {
+        let mut st = convert_state().lock().unwrap();
+        if st.running {
+            return "{\"error\":\"conversion already running\"}".into();
+        }
+        st.running = true;
+        st.done_layers = 0;
+        st.total_layers = 0;
+        st.message = "starting".into();
+    }
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let mut progress = |done: usize, total: usize| {
+            let mut st = convert_state().lock().unwrap();
+            st.done_layers = done;
+            st.total_layers = total;
+            st.message = format!("converting layer {done}/{total}");
+        };
+        let result = crate::converter::convert(
+            std::path::Path::new(&input),
+            std::path::Path::new(&output),
+            tile.max(1),
+            true,
+            &mut progress,
+        );
+        let mut st = convert_state().lock().unwrap();
+        st.running = false;
+        st.message = match result {
+            Ok(r) => format!(
+                "done in {:.1}s: {} layers, {} -> {}",
+                started.elapsed().as_secs_f64(),
+                r.layers,
+                crate::hw::fmt_bytes(r.source_ffn_bytes),
+                crate::hw::fmt_bytes(r.ggt_bytes)
+            ),
+            Err(e) => format!("failed: {e}"),
+        };
+        if st.total_layers > 0 && !st.message.starts_with("failed") {
+            st.done_layers = st.total_layers;
+        }
+    });
+    "{\"ok\":true}".into()
+}
+
+fn convert_status() -> String {
+    let st = convert_state().lock().unwrap().clone();
+    let pct = if st.total_layers == 0 {
+        0
+    } else {
+        st.done_layers * 100 / st.total_layers
+    };
+    format!(
+        "{{\"running\":{},\"done_layers\":{},\"total_layers\":{},\"percent\":{},\"message\":\"{}\"}}",
+        st.running,
+        st.done_layers,
+        st.total_layers,
+        pct,
+        esc(&st.message)
+    )
+}

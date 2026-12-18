@@ -82,11 +82,15 @@ fn read_ffn_parallel(
     })
 }
 
+/// `progress(layers_done, layers_total)` is called at start and after
+/// every converted layer so CLI/GUI can show a live progress bar
+/// instead of a silent wait.
 pub fn convert(
     gguf_path: &Path,
     out_path: &Path,
     tile_neurons: usize,
     sort_importance: bool,
+    progress: &mut dyn FnMut(usize, usize),
 ) -> io::Result<ConvertReport> {
     let g = gguf::parse(gguf_path)?;
     // Discover FFN layers.
@@ -135,7 +139,8 @@ pub fn convert(
     let mut err_den = 0f64;
     let mut layer_meta: Vec<String> = Vec::new();
 
-    for &layer in &layer_ids {
+    progress(0, layer_ids.len());
+    for (layer_idx, &layer) in layer_ids.iter().enumerate() {
         let gate_t = find(&format!("blk.{layer}.ffn_gate.weight"))?;
         let up_t = find(&format!("blk.{layer}.ffn_up.weight"))?;
         let down_t = find(&format!("blk.{layer}.ffn_down.weight"))?;
@@ -246,6 +251,7 @@ pub fn convert(
             down_t.type_name()
         ));
         layer_blobs.push(blob);
+        progress(layer_idx + 1, layer_ids.len());
     }
 
     let manifest = format!(
@@ -708,7 +714,7 @@ mod tests {
         let gguf_path = dir.join("tiny.gguf");
         let ggt_path = dir.join("tiny.ggt");
         synthetic_gguf(&gguf_path);
-        let report = convert(&gguf_path, &ggt_path, 64, true).unwrap();
+        let report = convert(&gguf_path, &ggt_path, 64, true, &mut |_, _| {}).unwrap();
         assert_eq!(report.layers, 1);
         assert_eq!(report.hidden, 64);
         assert_eq!(report.intermediate, 128);
