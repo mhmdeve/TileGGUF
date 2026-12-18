@@ -84,7 +84,7 @@ fn handle(stream: &mut std::net::TcpStream) -> std::io::Result<()> {
     }
     let (content_type, body) = route(&path, &body_text);
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(response.as_bytes())?;
@@ -361,16 +361,25 @@ const $=id=>document.getElementById(id);
 const escHtml=t=>t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 // Markdown-lite: fenced code blocks with copy, inline code, bold, paragraphs.
 function renderMd(text){
-  const parts=text.split(/```(\w*)\n?/);
-  let html='';
-  for(let i=0;i<parts.length;i++){
-    if(i%3===0){ html+=renderText(parts[i]); }
-    else if(i%3===1){
-      const lang=parts[i]||'code'; const code=parts[i+1]||'';
-      html+=`<div class="codeblock"><div class="codehead"><span>${escHtml(lang)}</span><button class="copybtn" onclick="copyCode(this)">Copy code</button></div><pre><code>${escHtml(code.replace(/\n$/,''))}</code></pre></div>`;
-      i++;
+  // Line-based fence parser: handles ```lang, bare ```, and
+  // unclosed final fence (streaming / token limit).
+  const lines=text.split('\n');
+  let html='',buf=[],inCode=false,lang='code';
+  const flushText=()=>{if(buf.length){html+=renderText(buf.join('\n'));buf=[];}};
+  const flushCode=()=>{
+    html+=`<div class="codeblock"><div class="codehead"><span>${escHtml(lang)}</span><button class="copybtn" onclick="copyCode(this)">Copy code</button></div><pre><code>${escHtml(buf.join('\n').replace(/\n+$/,''))}</code></pre></div>`;
+    buf=[];
+  };
+  for(const line of lines){
+    const fence=line.match(/^\s*```\s*([A-Za-z0-9_+-]*)\s*$/);
+    if(fence){
+      if(inCode){flushCode();inCode=false;lang='code';}
+      else{flushText();inCode=true;lang=fence[1]||'code';}
+    }else{
+      buf.push(line);
     }
   }
+  if(inCode)flushCode();else flushText();
   return html;
 }
 function renderText(t){
