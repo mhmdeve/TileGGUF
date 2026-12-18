@@ -1372,10 +1372,15 @@ unsafe fn q4_dot_q8_pair_avx2(gate: &[u8], up: &[u8], x: &Q8Input) -> (f32, f32)
     let ones16 = _mm256_set1_epi16(1);
     let mut acc_g = _mm256_setzero_ps();
     let mut acc_u = _mm256_setzero_ps();
+    let mut corr_g = 0f32;
+    let mut corr_u = 0f32;
     let blocks = gate.len() / 18;
     for b in 0..blocks {
         let xq = _mm256_loadu_si256(x.values.as_ptr().add(b * 32) as *const __m256i);
-        for (row, acc) in [(gate, &mut acc_g), (up, &mut acc_u)] {
+        for (row, acc, corr) in [
+            (gate, &mut acc_g, &mut corr_g),
+            (up, &mut acc_u, &mut corr_u),
+        ] {
             let block = &row[b * 18..b * 18 + 18];
             let d = crate::dequant::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
             let packed = _mm_loadu_si128(block.as_ptr().add(2) as *const __m128i);
@@ -1386,19 +1391,7 @@ unsafe fn q4_dot_q8_pair_avx2(gate: &[u8], up: &[u8], x: &Q8Input) -> (f32, f32)
             let quads = _mm256_madd_epi16(pairs, ones16);
             let scale = _mm256_set1_ps(d * x.scales[b]);
             *acc = _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(quads), *acc);
-            *acc = _mm256_add_ps(
-                *acc,
-                _mm256_set_ps(
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    -8.0 * d * x.scales[b] * x.sums[b] as f32,
-                ),
-            );
+            *corr += d * x.scales[b] * x.sums[b] as f32;
         }
     }
     let reduce = |acc: __m256| -> f32 {
@@ -1410,7 +1403,7 @@ unsafe fn q4_dot_q8_pair_avx2(gate: &[u8], up: &[u8], x: &Q8Input) -> (f32, f32)
         let shuf2 = _mm_shuffle_ps(sums, sums, 1);
         _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
     };
-    (reduce(acc_g), reduce(acc_u))
+    (reduce(acc_g) - 8.0 * corr_g, reduce(acc_u) - 8.0 * corr_u)
 }
 
 pub fn q4_dot_q8(row: &[u8], x: &Q8Input) -> f32 {
@@ -1447,6 +1440,7 @@ unsafe fn q4_dot_q8_avx2(row: &[u8], x: &Q8Input) -> f32 {
     // Accumulate scaled block sums in f32 lanes; one horizontal
     // reduction at the end instead of per block.
     let mut acc = _mm256_setzero_ps();
+    let mut corr = 0f32;
     for (b, block) in row.chunks_exact(18).enumerate() {
         let d = crate::dequant::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
         let packed = _mm_loadu_si128(block.as_ptr().add(2) as *const __m128i);
@@ -1458,20 +1452,9 @@ unsafe fn q4_dot_q8_avx2(row: &[u8], x: &Q8Input) -> f32 {
         let quads = _mm256_madd_epi16(pairs, ones16);
         let scale = _mm256_set1_ps(d * x.scales[b]);
         acc = _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(quads), acc);
-        // subtract 8*sum(xq) term via lane 0 correction below
-        acc = _mm256_add_ps(
-            acc,
-            _mm256_set_ps(
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                -8.0 * d * x.scales[b] * x.sums[b] as f32,
-            ),
-        );
+        // -8*sum(xq) correction accumulated scalar; one subtract at
+        // the end instead of a vector set+add per block.
+        corr += d * x.scales[b] * x.sums[b] as f32;
     }
     let hi = _mm256_extractf128_ps(acc, 1);
     let lo = _mm256_castps256_ps128(acc);
@@ -1479,7 +1462,7 @@ unsafe fn q4_dot_q8_avx2(row: &[u8], x: &Q8Input) -> f32 {
     let shuf = _mm_movehl_ps(sum, sum);
     let sums = _mm_add_ps(sum, shuf);
     let shuf2 = _mm_shuffle_ps(sums, sums, 1);
-    _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+    _mm_cvtss_f32(_mm_add_ss(sums, shuf2)) - 8.0 * corr
 }
 
 fn use_f32_kernel() -> bool {

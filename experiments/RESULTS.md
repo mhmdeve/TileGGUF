@@ -476,3 +476,10 @@ input loads: O 11.9-12.1 vs 12.0-13.0 interleaved.
 Pair-row QKV: qkv 18.2-18.8 vs 15.4 ms/token, reverted
 (pair kept for O/head matvec only). TILEGGUF_PREFETCH=1
 in combined mode: FFN 150.9-161.3 vs 138.5-149.4, worse.
+
+## 31. Scalar correction in int8 Q4 dot (2026-12-18)
+
+-8*sum correction accumulated as scalar, subtracted once
+instead of vector set+add per block (single + pair kernels).
+Kubuntu interleaved old/new: FFN 207.1-208.9 -> 202.4-203.1
+ms/token (~-2.3%, 3/3 pairs) under heavy load drift.
