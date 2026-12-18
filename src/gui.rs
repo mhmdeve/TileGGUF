@@ -115,6 +115,9 @@ fn route(path: &str, body: &str) -> (&'static str, String) {
         "/api/chat/clear" => ("application/json", chat_clear()),
         "/api/chat/models" => ("application/json", chat_models()),
         "/api/chat/config" => ("application/json", chat_config(body)),
+        "/api/chat/chats" => ("application/json", chat_list()),
+        "/api/chat/open" => ("application/json", chat_open(body)),
+        "/api/chat/delete" => ("application/json", chat_delete(body)),
         _ => ("application/json", "{\"error\":\"not found\"}".to_string()),
     }
 }
@@ -280,7 +283,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 :root{color-scheme:dark;--bg:#212121;--side:#171717;--panel:#2f2f2f;--text:#ececec;--muted:#b4b4b4;--accent:#10a37f;--border:#3a3a3a}
 *{box-sizing:border-box}
 body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:var(--bg);color:var(--text);height:100vh;display:flex;overflow:hidden}
-aside{width:280px;background:var(--side);padding:14px;display:flex;flex-direction:column;gap:12px;overflow-y:auto;flex-shrink:0}
+aside{width:280px;background:var(--side);padding:14px;display:flex;flex-direction:column;gap:12px;flex-shrink:0;height:100vh}.chat-list{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:4px;min-height:0}.chat-item{display:flex;justify-content:space-between;align-items:center;gap:6px;padding:9px 10px;border-radius:9px;cursor:pointer;font-size:13.5px;color:var(--text)}.chat-item:hover{background:var(--panel)}.chat-item.current{background:var(--panel)}.chat-item span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.chat-del{background:transparent;border:0;color:var(--muted);cursor:pointer;font-size:13px;flex-shrink:0}.chat-del:hover{color:#f87171}
 aside h1{font-size:17px;margin:2px 4px}
 .newchat{background:transparent;border:1px solid var(--border);color:var(--text);border-radius:10px;padding:10px;text-align:left;cursor:pointer;font-size:14px}
 .newchat:hover{background:var(--panel)}
@@ -326,7 +329,7 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
 <aside>
 <h1>TileGGUF</h1>
 <button class="newchat" id="new_chat">＋ New chat</button>
-<div style="flex:1"></div>
+<div id="chat_list" class="chat-list"></div>
 <button class="newchat" id="open_settings">⚙ Settings</button>
 </aside>
 <div id="settings_page" class="settings-page" hidden>
@@ -450,8 +453,28 @@ $('load_btn').addEventListener('click',async()=>{
   refreshStatus();
 });
 $('new_chat').addEventListener('click',async()=>{
-  await fetch('/api/chat/clear',{method:'POST'});renderHistory([]);
+  await fetch('/api/chat/clear',{method:'POST'});renderHistory([]);loadChatList();
 });
+async function loadChatList(){
+  try{
+    const r=await (await fetch('/api/chat/chats')).json();
+    const box=$('chat_list');
+    if(!r.chats.length){box.innerHTML='<p class="note">No chats yet</p>';return;}
+    box.innerHTML=r.chats.map(c=>`<div class="chat-item${c.current?' current':''}" data-id="${escHtml(c.id)}"><span>${escHtml(c.title)}</span><button class="chat-del" data-del="${escHtml(c.id)}" title="Delete">🗑</button></div>`).join('');
+    box.querySelectorAll('.chat-item').forEach(el=>el.addEventListener('click',async e=>{
+      if(e.target.dataset.del)return;
+      const body=new URLSearchParams({id:el.dataset.id});
+      const r=await (await fetch('/api/chat/open',{method:'POST',body})).json();
+      if(r.history)renderHistory(r.history);
+      loadChatList();
+    }));
+    box.querySelectorAll('.chat-del').forEach(btn=>btn.addEventListener('click',async()=>{
+      const body=new URLSearchParams({id:btn.dataset.del});
+      await fetch('/api/chat/delete',{method:'POST',body});
+      loadChatList();
+    }));
+  }catch(e){}
+}
 for(const id of ['temp','tokens','gpu_sel']){
   $(id).addEventListener('change',()=>{
     const body=new URLSearchParams({temp:$('temp').value,tokens:$('tokens').value,gpu:$('gpu_sel').value});
@@ -492,7 +515,7 @@ async function send(){
     }
   }catch(e){bubble.textContent='Error: '+e;}
   bubble.classList.remove('cursor');
-  sending=false;$('send_btn').disabled=false;$('input').focus();
+  sending=false;$('send_btn').disabled=false;$('input').focus();loadChatList();
   $('msgs').scrollTop=$('msgs').scrollHeight;
 }
 $('send_btn').addEventListener('click',send);
@@ -503,7 +526,7 @@ $('input').addEventListener('input',e=>{
   e.target.style.height='auto';
   e.target.style.height=Math.min(180,e.target.scrollHeight)+'px';
 });
-(async()=>{await loadModels();refreshStatus();setInterval(refreshStatus,1000);
+(async()=>{await loadModels();loadChatList();refreshStatus();setInterval(refreshStatus,1000);
   try{const h=await (await fetch('/api/chat/history')).json();if(h.history.length)renderHistory(h.history);}catch(e){}
 })();
 </script></body></html>"#;
@@ -647,6 +670,7 @@ struct ChatState {
     model_name: String,
     message: String,
     history: Vec<(String, String)>, // (role, text)
+    chat_id: String,
 }
 
 fn chat_state() -> &'static std::sync::Mutex<ChatState> {
@@ -658,6 +682,7 @@ fn chat_state() -> &'static std::sync::Mutex<ChatState> {
             model_name: String::new(),
             message: "no model loaded".into(),
             history: Vec::new(),
+            chat_id: new_chat_id(),
         })
     })
 }
@@ -748,7 +773,6 @@ fn chat_load(body: &str) -> String {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.clone());
                 st.message = format!("loaded in {:.1}s", started.elapsed().as_secs_f64());
-                st.history.clear();
             }
             Err(e) => fail(format!("load failed: {e}")),
         }
@@ -782,7 +806,10 @@ fn chat_history() -> String {
 }
 
 fn chat_clear() -> String {
-    chat_state().lock().unwrap().history.clear();
+    persist_current_chat();
+    let mut st = chat_state().lock().unwrap();
+    st.history.clear();
+    st.chat_id = new_chat_id();
     "{\"ok\":true,\"history\":[]}".into()
 }
 
@@ -810,6 +837,14 @@ fn chat_send(body: &str) -> String {
     let mut ids = Vec::new();
     if let Some(im_start) = model.tokenizer.special_id("<|im_start|>") {
         let im_end = model.tokenizer.special_id("<|im_end|>");
+        ids.push(im_start);
+        ids.extend(model.tokenizer.encode(
+            "system\nYou are a helpful assistant. Use the conversation history to answer follow-up questions.",
+        ));
+        if let Some(end) = im_end {
+            ids.push(end);
+        }
+        ids.extend(model.tokenizer.encode("\n"));
         for (role, text) in &history {
             ids.push(im_start);
             ids.extend(model.tokenizer.encode(&format!("{role}\n{text}")));
@@ -845,12 +880,15 @@ fn chat_send(body: &str) -> String {
     };
     let mut st = chat_state().lock().unwrap();
     st.history.push(("assistant".into(), reply.clone()));
+    let history_out = history_json(&st.history);
+    drop(st);
+    persist_current_chat();
     format!(
         "{{\"reply\":\"{}\",\"tokens\":{},\"tok_s\":{:.2},\"history\":{}}}",
         esc(&reply),
         generated.len(),
         tok_s,
-        history_json(&st.history)
+        history_out
     )
 }
 
@@ -1115,6 +1153,14 @@ fn chat_send_stream(stream: &mut std::net::TcpStream, body: &str) -> std::io::Re
     let mut ids = Vec::new();
     if let Some(im_start) = model.tokenizer.special_id("<|im_start|>") {
         let im_end = model.tokenizer.special_id("<|im_end|>");
+        ids.push(im_start);
+        ids.extend(model.tokenizer.encode(
+            "system\nYou are a helpful assistant. Use the conversation history to answer follow-up questions.",
+        ));
+        if let Some(end) = im_end {
+            ids.push(end);
+        }
+        ids.extend(model.tokenizer.encode("\n"));
         for (role, text) in &history {
             ids.push(im_start);
             ids.extend(model.tokenizer.encode(&format!("{role}\n{text}")));
@@ -1176,7 +1222,138 @@ fn chat_send_stream(stream: &mut std::net::TcpStream, body: &str) -> std::io::Re
         history_json(&st.history)
     );
     drop(st);
+    persist_current_chat();
     send_chunk(stream, &final_line);
     send_chunk(stream, "");
     Ok(())
+}
+
+// ---- Persistent chats (data_dir/chats/<id>.txt) ----
+
+fn new_chat_id() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("chat-{secs}")
+}
+
+fn chats_dir() -> std::path::PathBuf {
+    let dir = data_dir().join("chats");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn persist_current_chat() {
+    let (id, history) = {
+        let st = chat_state().lock().unwrap();
+        (st.chat_id.clone(), st.history.clone())
+    };
+    if history.is_empty() {
+        return;
+    }
+    let mut out = String::new();
+    for (role, text) in &history {
+        out.push_str(role);
+        out.push('\t');
+        out.push_str(&esc(text));
+        out.push('\n');
+    }
+    let _ = std::fs::write(chats_dir().join(format!("{id}.txt")), out);
+}
+
+fn unesc(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(o) => out.push(o),
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn read_chat_file(path: &std::path::Path) -> Vec<(String, String)> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let (role, body) = line.split_once('\t')?;
+            Some((role.to_string(), unesc(body)))
+        })
+        .collect()
+}
+
+fn chat_list() -> String {
+    persist_current_chat();
+    let current = chat_state().lock().unwrap().chat_id.clone();
+    let mut items: Vec<(String, String, usize)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(chats_dir()) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "txt") {
+                let id = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let history = read_chat_file(&path);
+                let title = history
+                    .iter()
+                    .find(|(r, _)| r == "user")
+                    .map(|(_, t)| t.chars().take(48).collect::<String>())
+                    .unwrap_or_else(|| "New chat".into());
+                items.push((id, title, history.len()));
+            }
+        }
+    }
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    let json: Vec<String> = items
+        .iter()
+        .map(|(id, title, n)| {
+            format!(
+                "{{\"id\":\"{}\",\"title\":\"{}\",\"messages\":{},\"current\":{}}}",
+                esc(id),
+                esc(title),
+                n,
+                id == &current
+            )
+        })
+        .collect();
+    format!("{{\"chats\":[{}]}}", json.join(","))
+}
+
+fn chat_open(body: &str) -> String {
+    let id = param_str(body, "id");
+    if id.is_empty() || id.contains('/') || id.contains("..") {
+        return "{\"error\":\"bad chat id\"}".into();
+    }
+    persist_current_chat();
+    let history = read_chat_file(&chats_dir().join(format!("{id}.txt")));
+    let mut st = chat_state().lock().unwrap();
+    st.chat_id = id;
+    st.history = history;
+    format!("{{\"ok\":true,\"history\":{}}}", history_json(&st.history))
+}
+
+fn chat_delete(body: &str) -> String {
+    let id = param_str(body, "id");
+    if id.is_empty() || id.contains('/') || id.contains("..") {
+        return "{\"error\":\"bad chat id\"}".into();
+    }
+    let _ = std::fs::remove_file(chats_dir().join(format!("{id}.txt")));
+    let mut st = chat_state().lock().unwrap();
+    if st.chat_id == id {
+        st.history.clear();
+        st.chat_id = new_chat_id();
+    }
+    "{\"ok\":true}".into()
 }
