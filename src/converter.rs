@@ -708,6 +708,29 @@ mod tests {
     }
 
     #[test]
+    fn q8_dot_close_to_f32_dot() {
+        let hidden = 256;
+        let mut row = vec![0u8; hidden / 32 * 18];
+        let mut state = 0x87654321u32;
+        for b in row.iter_mut() {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (state >> 24) as u8;
+        }
+        for block in row.chunks_exact_mut(18) {
+            block[0..2].copy_from_slice(&crate::dequant::f32_to_f16(0.05).to_le_bytes());
+        }
+        let x: Vec<f32> = (0..hidden)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0)
+            .collect();
+        let exact = q4_dot_scalar(&row, &x);
+        let q8 = q4_dot_q8(&row, &Q8Input::quantize(&x));
+        assert!(
+            (exact - q8).abs() < 0.02 * exact.abs().max(1.0),
+            "exact {exact} q8 {q8}"
+        );
+    }
+
+    #[test]
     fn q4_kernel_matches_scalar() {
         // Random-ish Q4_0 row (hidden 128) + input; SIMD path must
         // agree with scalar dot and axpy.
@@ -955,6 +978,10 @@ fn ffn_q4_parallel(
     let row_bytes = hidden / 32 * 18;
     let section = tile_neurons * row_bytes;
     let tile_bytes = section * 3;
+    // Quantize the input once per layer to int8 blocks; gate/up dots
+    // then run as integer maddubs instead of f32 FMA unpacking.
+    let q8x = Q8Input::quantize(x);
+    let q8x = &q8x;
     let threads = threads.max(1).min(keep_tiles.max(1));
     let chunk = keep_tiles.div_ceil(threads);
     let partials: Vec<Vec<f32>> = std::thread::scope(|scope| {
@@ -971,8 +998,13 @@ fn ffn_q4_parallel(
                                 &raw[base + slot * row_bytes..base + (slot + 1) * row_bytes];
                             let up_row = &raw[base + section + slot * row_bytes
                                 ..base + section + (slot + 1) * row_bytes];
-                            let g = q4_dot(gate_row, x);
-                            let u = q4_dot(up_row, x);
+                            // TILEGGUF_KERNEL=f32 selects the f32 AVX2
+                            // dot for A/B comparison with int8.
+                            let (g, u) = if use_f32_kernel() {
+                                (q4_dot(gate_row, x), q4_dot(up_row, x))
+                            } else {
+                                (q4_dot_q8(gate_row, q8x), q4_dot_q8(up_row, q8x))
+                            };
                             let a = g / (1.0 + (-g).exp()) * u;
                             if a == 0.0 {
                                 continue;
@@ -1082,4 +1114,115 @@ fn q4_axpy(row: &[u8], a: f32, out: &mut [f32]) {
             out[b * 32 + j + 16] += scale * ((block[2 + j] >> 4) as f32 - 8.0);
         }
     }
+}
+
+/// Input quantized to int8 per 32-block (Q8_0 style) for integer
+/// dot products against Q4_0 weights, llama.cpp-style.
+#[derive(Clone)]
+pub struct Q8Input {
+    values: Vec<i8>,
+    scales: Vec<f32>,
+    sums: Vec<i32>,
+}
+
+impl Q8Input {
+    pub fn quantize(x: &[f32]) -> Self {
+        let blocks = x.len() / 32;
+        let mut values = vec![0i8; x.len()];
+        let mut scales = vec![0f32; blocks];
+        let mut sums = vec![0i32; blocks];
+        for b in 0..blocks {
+            let chunk = &x[b * 32..b * 32 + 32];
+            let max_abs = chunk.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+            scales[b] = scale;
+            let mut sum = 0i32;
+            for i in 0..32 {
+                let q = (chunk[i] / scale).round().clamp(-127.0, 127.0) as i8;
+                values[b * 32 + i] = q;
+                sum += q as i32;
+            }
+            sums[b] = sum;
+        }
+        Q8Input {
+            values,
+            scales,
+            sums,
+        }
+    }
+}
+
+#[inline]
+fn q4_dot_q8(row: &[u8], x: &Q8Input) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            return unsafe { q4_dot_q8_avx2(row, x) };
+        }
+    }
+    q4_dot_q8_scalar(row, x)
+}
+
+#[inline]
+fn q4_dot_q8_scalar(row: &[u8], x: &Q8Input) -> f32 {
+    let mut acc = 0f32;
+    for (b, block) in row.chunks_exact(18).enumerate() {
+        let d = crate::dequant::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let mut sum = 0i32;
+        for j in 0..16 {
+            sum += (block[2 + j] & 0x0f) as i32 * x.values[b * 32 + j] as i32;
+            sum += (block[2 + j] >> 4) as i32 * x.values[b * 32 + j + 16] as i32;
+        }
+        acc += d * x.scales[b] * (sum - 8 * x.sums[b]) as f32;
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn q4_dot_q8_avx2(row: &[u8], x: &Q8Input) -> f32 {
+    use std::arch::x86_64::*;
+    let mask = _mm_set1_epi8(0x0f);
+    let ones16 = _mm256_set1_epi16(1);
+    // Accumulate scaled block sums in f32 lanes; one horizontal
+    // reduction at the end instead of per block.
+    let mut acc = _mm256_setzero_ps();
+    for (b, block) in row.chunks_exact(18).enumerate() {
+        let d = crate::dequant::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let packed = _mm_loadu_si128(block.as_ptr().add(2) as *const __m128i);
+        let lo = _mm_and_si128(packed, mask);
+        let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask);
+        let w = _mm256_insertf128_si256(_mm256_castsi128_si256(lo), hi, 1);
+        let xq = _mm256_loadu_si256(x.values.as_ptr().add(b * 32) as *const __m256i);
+        let pairs = _mm256_maddubs_epi16(w, xq);
+        let quads = _mm256_madd_epi16(pairs, ones16);
+        let scale = _mm256_set1_ps(d * x.scales[b]);
+        acc = _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(quads), acc);
+        // subtract 8*sum(xq) term via lane 0 correction below
+        acc = _mm256_add_ps(
+            acc,
+            _mm256_set_ps(
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                -8.0 * d * x.scales[b] * x.sums[b] as f32,
+            ),
+        );
+    }
+    let hi = _mm256_extractf128_ps(acc, 1);
+    let lo = _mm256_castps256_ps128(acc);
+    let sum = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehl_ps(sum, sum);
+    let sums = _mm_add_ps(sum, shuf);
+    let shuf2 = _mm_shuffle_ps(sums, sums, 1);
+    _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+}
+
+fn use_f32_kernel() -> bool {
+    static F32: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F32.get_or_init(|| std::env::var("TILEGGUF_KERNEL").is_ok_and(|v| v == "f32"))
 }
