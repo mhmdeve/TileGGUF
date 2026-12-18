@@ -245,7 +245,7 @@ pub fn convert(
                 );
             }
         }
-        if version >= 2 {
+        if version == 2 {
             // v2 down section transposed: per tile, hidden rows each
             // holding tile_neurons values, so runtime down is also an
             // int8 dot product (out[h] = dot(a_tile, down_row)) instead
@@ -281,7 +281,11 @@ pub fn convert(
                 for h in 0..hidden {
                     values[h] = down[h * intermediate + neuron];
                 }
-                let start = tile * tile_bytes + 2 * tile_neurons * row_bytes + slot * row_bytes;
+                let start = if version == 3 {
+                    tile * tile_bytes + slot * 3 * row_bytes + 2 * row_bytes
+                } else {
+                    tile * tile_bytes + 2 * tile_neurons * row_bytes + slot * row_bytes
+                };
                 requant_row(
                     &values,
                     &mut blob[start..start + row_bytes],
@@ -864,6 +868,32 @@ mod tests {
         assert!(oracle.rows[1].oracle_rel_error < 1e-6);
         // Oracle selection never worse than static at same keep.
         assert!(oracle.rows[0].oracle_rel_error <= oracle.rows[0].static_rel_error + 1e-9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3_triplets_match_v1_matrices() {
+        // Regression: v3 down rows must land in the triplet slots,
+        // not the v2 transposed section (engine generation caught
+        // this; oracle keep-100% is self-referential and did not).
+        let dir = std::env::temp_dir().join(format!("tilegguf-test-v3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gguf_path = dir.join("tiny.gguf");
+        synthetic_gguf(&gguf_path);
+        let v1_path = dir.join("tiny-v1.ggt");
+        let v3_path = dir.join("tiny-v3.ggt");
+        convert(&gguf_path, &v1_path, 64, true, 1, &mut |_, _| {}).unwrap();
+        convert(&gguf_path, &v3_path, 64, true, 3, &mut |_, _| {}).unwrap();
+        let a = load_layer(&open_ggt(&v1_path).unwrap(), 0).unwrap();
+        let b = load_layer(&open_ggt(&v3_path).unwrap(), 0).unwrap();
+        for (name, x, y) in [
+            ("gate", &a.gate, &b.gate),
+            ("up", &a.up, &b.up),
+            ("down", &a.down, &b.down),
+        ] {
+            let max_diff = x.iter().zip(y).fold(0f32, |m, (u, v)| m.max((u - v).abs()));
+            assert!(max_diff < 1e-6, "{name} max diff {max_diff}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -1731,4 +1761,42 @@ pub fn run_ffn_batch(
         ms_per_token: elapsed * 1000.0 / (steps * batch) as f64,
         bytes_per_token: bytes_per_token / batch as u64,
     })
+}
+
+/// Single-token FFN over one layer's tiles (engine use), tiles split
+/// across threads. Supports v1/v3 layouts.
+pub fn ffn_tiles_single(
+    raw: &[u8],
+    x: &[f32],
+    hidden: usize,
+    tile_neurons: usize,
+    tiles: usize,
+    threads: usize,
+    version: u32,
+) -> Vec<f32> {
+    let threads = threads.max(1).min(tiles.max(1));
+    let chunk = tiles.div_ceil(threads);
+    let partials: Vec<Vec<f32>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let start = t * chunk;
+                let end = ((t + 1) * chunk).min(tiles);
+                scope.spawn(move || {
+                    if start < end {
+                        ffn_q4_chunk(raw, x, hidden, tile_neurons, start, end, 1, version)
+                    } else {
+                        vec![0f32; hidden]
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut out = vec![0f32; hidden];
+    for p in partials {
+        for h in 0..hidden {
+            out[h] += p[h];
+        }
+    }
+    out
 }

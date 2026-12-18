@@ -62,7 +62,7 @@ cargo build --release
 ./target/release/tilegguf convert model.gguf model.ggt --tile 128
 ./target/release/tilegguf oracle model.ggt --layer 11 --embeddings model.gguf
 ./target/release/tilegguf run model.ggt --tokens 20   # real FFN tile execution
-./target/release/tilegguf convert model.gguf model-v3.ggt --v3  # interleaved triplets
+./target/release/tilegguf generate model.gguf model.ggt --chat --prompt "Hello" --tokens 64  # real generation, FFN from tiles
 ./target/release/tilegguf run model-v3.ggt --tokens 40 --batch 4  # read-once reuse
 ./target/release/tilegguf gui --port 8787                # http://127.0.0.1:8787
 ./target/release/tilegguf demo

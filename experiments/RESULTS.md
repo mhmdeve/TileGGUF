@@ -206,3 +206,23 @@ Kubuntu: 138.5 ms/token, no per-token gain there (compute-bound
 down axpy dominates; batch reuse still cuts bytes/token 4x for
 SSD-streamed models). v3 is now the default convert format;
 --v1/--v2 remain for experiments.
+
+## 9. Full forward pass + generation (2026-12-18)
+
+`tilegguf generate model.gguf model.ggt --chat --prompt "..."` runs
+the whole Qwen2 model: BPE tokenizer from GGUF metadata, attention
+with KV cache + NEOX RoPE, FFN from .ggt tiles, LM head (separate
+output.weight when present, tied embedding otherwise), greedy
+decoding. Non-FFN matrices are requantized to Q8_0 at load with
+int8 maddubs matvecs (scalar f16 matvec was ~15x slower).
+
+First end-to-end test caught a real bug the FFN-only runner could
+not: the v3 converter wrote down rows in the v2 transposed section
+instead of the triplet slots (oracle keep-100% is self-referential,
+so it never showed). Fixed, with a v1-vs-v3 matrix regression test.
+Any .ggt converted with --v3 before this fix must be reconverted;
+the v3 speed measurements remain valid (same bytes/layout).
+
+Qwen2.5-0.5B-Instruct + v3 tiles on the shared VM: coherent chat
+("What is the capital of France?" -> "Paris"), ~5 tok/s including
+prompt processing. Hamza's Kubuntu number pending.

@@ -15,6 +15,7 @@
 mod bench;
 mod converter;
 mod dequant;
+mod engine;
 mod gguf;
 mod gui;
 mod hw;
@@ -37,6 +38,7 @@ fn main() {
         "convert" => cmd_convert(rest),
         "oracle" => cmd_oracle(rest),
         "run" => cmd_run(rest),
+        "generate" => cmd_generate(rest),
         "gui" => {
             let port = flag(rest, "--port", 8787.0) as u16;
             if let Err(e) = gui::serve(port) {
@@ -70,7 +72,7 @@ fn print_help() {
          [--tokens 30] [--keep 0.3] [--threads 4] [--io-threads 4]\n                 \
          [--cache-mb 2] [--json]\n  tilegguf convert <model.gguf> <out.ggt> [--tile 128] [--no-sort]\n  \
          tilegguf oracle <model.ggt> [--layer 0] [--inputs 32] [--embeddings model.gguf]
-  tilegguf run <model.ggt> [--tokens 20] [--threads 0] [--keep 1.0]\n  tilegguf gui [--port 8787]\n  tilegguf demo"
+  tilegguf run <model.ggt> [--tokens 20] [--threads 0] [--keep 1.0]\n  tilegguf generate <model.gguf> [model.ggt] --prompt <text> [--tokens 64] [--chat]\n  tilegguf gui [--port 8787]\n  tilegguf demo"
     );
 }
 
@@ -600,4 +602,76 @@ fn cmd_run(args: &[String]) {
         }
     }
     println!("Note: attention/embedding/LM head not included.");
+}
+
+fn cmd_generate(args: &[String]) {
+    let paths: Vec<&String> = args.iter().take_while(|a| !a.starts_with("--")).collect();
+    if paths.is_empty() {
+        eprintln!("usage: tilegguf generate <model.gguf> [model.ggt] --prompt \"text\" [--tokens 64] [--chat]");
+        std::process::exit(2);
+    }
+    let prompt = args
+        .iter()
+        .position(|a| a == "--prompt")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_else(|| "Hello".to_string());
+    let max_tokens = flag(args, "--tokens", 64.0) as usize;
+    let mut threads = flag(args, "--threads", 0.0) as usize;
+    if threads == 0 {
+        threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+    }
+    let started = std::time::Instant::now();
+    let model = match engine::Model::load(
+        Path::new(paths[0]),
+        paths.get(1).map(|p| Path::new(p.as_str())),
+        threads,
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("load failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    eprintln!("loaded in {:.1}s", started.elapsed().as_secs_f64());
+    let mut ids = Vec::new();
+    if args.iter().any(|a| a == "--chat") {
+        if let Some(im_start) = model.tokenizer.special_id("<|im_start|>") {
+            ids.push(im_start);
+            ids.extend(model.tokenizer.encode("user\n"));
+            ids.extend(model.tokenizer.encode(&prompt));
+            if let Some(im_end) = model.tokenizer.special_id("<|im_end|>") {
+                ids.push(im_end);
+            }
+            ids.extend(model.tokenizer.encode("\n"));
+            ids.push(im_start);
+            ids.extend(model.tokenizer.encode("assistant\n"));
+        } else {
+            ids = model.tokenizer.encode(&prompt);
+        }
+    } else {
+        ids = model.tokenizer.encode(&prompt);
+    }
+    eprintln!("prompt tokens: {}", ids.len());
+    print!("{prompt}");
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let gen_started = std::time::Instant::now();
+    let mut count = 0usize;
+    let generated = model.generate(&ids, max_tokens, |token| {
+        count += 1;
+        print!("{}", model.tokenizer.decode(&[token]));
+        let _ = std::io::stdout().flush();
+    });
+    println!();
+    let elapsed = gen_started.elapsed().as_secs_f64();
+    eprintln!(
+        "generated {} tokens in {:.1}s ({:.2} tok/s incl. prompt)",
+        generated.len(),
+        elapsed,
+        (ids.len() + generated.len()) as f64 / elapsed
+    );
+    let _ = count;
 }

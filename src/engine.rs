@@ -1,0 +1,734 @@
+//! Full Qwen2 forward pass: tokenizer (BPE from GGUF metadata),
+//! attention with KV cache + RoPE, FFN (from .ggt tiles when given,
+//! else dequantized GGUF weights), tied-embedding LM head, greedy
+//! generation. First correctness-focused version; speed work follows
+//! the same measurement loop as the FFN kernel.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
+
+use crate::converter::{self, GgtFile};
+use crate::dequant::{dequantize, f16_to_f32, f32_to_f16};
+use crate::gguf::{self, GgufFile, TensorInfo};
+
+fn invalid(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+// ---------- Tokenizer (GPT2-style byte BPE, Qwen2 vocab) ----------
+
+pub struct Tokenizer {
+    tokens: Vec<String>,
+    token_to_id: HashMap<String, u32>,
+    merge_ranks: HashMap<(String, String), u32>,
+    byte_encoder: [char; 256],
+    byte_decoder: HashMap<char, u8>,
+    pub eos_id: u32,
+}
+
+impl Tokenizer {
+    pub fn from_gguf(g: &GgufFile) -> Self {
+        let tokens = g.tokenizer_tokens.clone();
+        let token_to_id = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.clone(), i as u32))
+            .collect();
+        let mut merge_ranks = HashMap::new();
+        for (rank, merge) in g.tokenizer_merges.iter().enumerate() {
+            if let Some((a, b)) = merge.split_once(' ') {
+                merge_ranks.insert((a.to_string(), b.to_string()), rank as u32);
+            }
+        }
+        // GPT2 byte->unicode mapping.
+        let mut byte_encoder = ['\0'; 256];
+        let mut byte_decoder = HashMap::new();
+        let mut n = 0u32;
+        for b in 0..256u32 {
+            let printable =
+                (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b);
+            let c = if printable {
+                char::from_u32(b).unwrap()
+            } else {
+                let c = char::from_u32(256 + n).unwrap();
+                n += 1;
+                c
+            };
+            byte_encoder[b as usize] = c;
+            byte_decoder.insert(c, b as u8);
+        }
+        let eos_id = g
+            .meta("tokenizer.ggml.eos_token_id")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(151645);
+        Tokenizer {
+            tokens,
+            token_to_id,
+            merge_ranks,
+            byte_encoder,
+            byte_decoder,
+            eos_id,
+        }
+    }
+
+    pub fn special_id(&self, token: &str) -> Option<u32> {
+        self.token_to_id.get(token).copied()
+    }
+
+    fn bpe(&self, word: &str) -> Vec<String> {
+        let mut parts: Vec<String> = word.chars().map(|c| c.to_string()).collect();
+        if parts.len() <= 1 {
+            return parts;
+        }
+        loop {
+            let mut best: Option<(u32, usize)> = None;
+            for i in 0..parts.len() - 1 {
+                if let Some(&rank) = self
+                    .merge_ranks
+                    .get(&(parts[i].clone(), parts[i + 1].clone()))
+                {
+                    if best.is_none_or(|(r, _)| rank < r) {
+                        best = Some((rank, i));
+                    }
+                }
+            }
+            let Some((_, i)) = best else { break };
+            let merged = format!("{}{}", parts[i], parts[i + 1]);
+            parts.splice(i..i + 2, [merged]);
+            if parts.len() == 1 {
+                break;
+            }
+        }
+        parts
+    }
+
+    pub fn encode(&self, text: &str) -> Vec<u32> {
+        let mut ids = Vec::new();
+        for chunk in pretokenize(text) {
+            let encoded: String = chunk
+                .bytes()
+                .map(|b| self.byte_encoder[b as usize])
+                .collect();
+            for piece in self.bpe(&encoded) {
+                if let Some(&id) = self.token_to_id.get(&piece) {
+                    ids.push(id);
+                } else {
+                    // Fallback: single bytes.
+                    for c in piece.chars() {
+                        if let Some(&id) = self.token_to_id.get(&c.to_string()) {
+                            ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        ids
+    }
+
+    pub fn decode(&self, ids: &[u32]) -> String {
+        let mut bytes = Vec::new();
+        for &id in ids {
+            if let Some(token) = self.tokens.get(id as usize) {
+                if token.starts_with("<|") && token.ends_with("|>") {
+                    bytes.extend_from_slice(token.as_bytes());
+                } else {
+                    for c in token.chars() {
+                        if let Some(&b) = self.byte_decoder.get(&c) {
+                            bytes.push(b);
+                        }
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+/// Approximate Qwen2 pre-tokenization: contractions, words with
+/// leading space, numbers (1-3 digits), punctuation runs, whitespace.
+fn pretokenize(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut chunks = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let start = i;
+        // Leading spaces attach to the following word/punct (max 1
+        // space for words in GPT2 pattern; keep simple: attach all
+        // but leave trailing whitespace run separate if at end).
+        let mut spaces = 0;
+        while i < chars.len() && chars[i] == ' ' {
+            spaces += 1;
+            i += 1;
+        }
+        if i >= chars.len() {
+            chunks.push(chars[start..i].iter().collect());
+            break;
+        }
+        if spaces > 1 {
+            // Extra spaces form their own chunk(s); keep one attached.
+            chunks.push(" ".repeat(spaces - 1));
+        }
+        let c = chars[i];
+        if c.is_alphabetic() || c == '_' {
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+        } else if c.is_ascii_digit() {
+            let mut count = 0;
+            while i < chars.len() && chars[i].is_ascii_digit() && count < 3 {
+                i += 1;
+                count += 1;
+            }
+        } else if c.is_whitespace() {
+            while i < chars.len() && chars[i].is_whitespace() && chars[i] != ' ' {
+                i += 1;
+            }
+        } else {
+            while i < chars.len()
+                && !chars[i].is_alphanumeric()
+                && !chars[i].is_whitespace()
+                && chars[i] != '_'
+            {
+                i += 1;
+            }
+        }
+        let chunk_start = if spaces > 1 {
+            start + spaces - 1
+        } else {
+            start
+        };
+        chunks.push(chars[chunk_start..i].iter().collect());
+    }
+    chunks
+        .into_iter()
+        .filter(|c: &String| !c.is_empty())
+        .collect()
+}
+
+// ---------- Model ----------
+
+/// Row-major matrix quantized to Q8_0 blocks (34 bytes / 32 weights):
+/// half the bytes of f16 and int8 maddubs dots instead of scalar
+/// f16 conversion, which dominated the first engine version.
+struct Mat {
+    rows: usize,
+    cols: usize,
+    data: Vec<u8>, // rows * (cols/32) * 34
+    block_sums: Vec<i32>,
+}
+
+impl Mat {
+    fn from_f32(rows: usize, cols: usize, values: &[f32]) -> Mat {
+        assert_eq!(cols % 32, 0);
+        let blocks = cols / 32;
+        let mut data = vec![0u8; rows * blocks * 34];
+        let mut block_sums = vec![0i32; rows * blocks];
+        for r in 0..rows {
+            for b in 0..blocks {
+                let chunk = &values[r * cols + b * 32..r * cols + (b + 1) * 32];
+                let amax = chunk.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let d = amax / 127.0;
+                let off = (r * blocks + b) * 34;
+                data[off..off + 2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+                let mut sum = 0i32;
+                for j in 0..32 {
+                    let q = if d > 0.0 {
+                        (chunk[j] / d).round().clamp(-127.0, 127.0) as i8
+                    } else {
+                        0
+                    };
+                    data[off + 2 + j] = q as u8;
+                    sum += q as i32;
+                }
+                block_sums[r * blocks + b] = sum;
+            }
+        }
+        Mat {
+            rows,
+            cols,
+            data,
+            block_sums,
+        }
+    }
+
+    fn row_f32(&self, row: usize) -> Vec<f32> {
+        let blocks = self.cols / 32;
+        let mut out = vec![0f32; self.cols];
+        for b in 0..blocks {
+            let off = (row * blocks + b) * 34;
+            let d = f16_to_f32(u16::from_le_bytes([self.data[off], self.data[off + 1]]));
+            for j in 0..32 {
+                out[b * 32 + j] = self.data[off + 2 + j] as i8 as f32 * d;
+            }
+        }
+        out
+    }
+
+    fn matvec(&self, x: &[f32], threads: usize) -> Vec<f32> {
+        // Quantize input once: u8 biased by +128 for maddubs
+        // (unsigned x signed), correction -128 * sum(wq) per block.
+        let blocks = self.cols / 32;
+        let mut xq = vec![0u8; self.cols];
+        let mut xscales = vec![0f32; blocks];
+        for b in 0..blocks {
+            let chunk = &x[b * 32..(b + 1) * 32];
+            let amax = chunk.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let d = amax / 127.0;
+            xscales[b] = d;
+            for j in 0..32 {
+                let q = if d > 0.0 {
+                    (chunk[j] / d).round().clamp(-127.0, 127.0) as i32
+                } else {
+                    0
+                };
+                xq[b * 32 + j] = (q + 128) as u8;
+            }
+        }
+        let mut out = vec![0f32; self.rows];
+        let chunk_rows = self.rows.div_ceil(threads.max(1));
+        std::thread::scope(|scope| {
+            let mut rest: &mut [f32] = &mut out;
+            let mut start = 0usize;
+            while start < self.rows {
+                let end = (start + chunk_rows).min(self.rows);
+                let (part, tail) = rest.split_at_mut(end - start);
+                rest = tail;
+                let (data, sums, xq, xscales) = (&self.data, &self.block_sums, &xq, &xscales);
+                scope.spawn(move || {
+                    for (i, row) in (start..end).enumerate() {
+                        part[i] = q8_row_dot(data, sums, row, blocks, xq, xscales);
+                    }
+                });
+                start = end;
+            }
+        });
+        out
+    }
+}
+
+fn q8_row_dot(
+    data: &[u8],
+    block_sums: &[i32],
+    row: usize,
+    blocks: usize,
+    xq: &[u8],
+    xscales: &[f32],
+) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            return unsafe { q8_row_dot_avx2(data, block_sums, row, blocks, xq, xscales) };
+        }
+    }
+    let mut acc = 0f32;
+    for b in 0..blocks {
+        let off = (row * blocks + b) * 34;
+        let d = f16_to_f32(u16::from_le_bytes([data[off], data[off + 1]]));
+        let mut sum = 0i32;
+        for j in 0..32 {
+            sum += xq[b * 32 + j] as i32 * data[off + 2 + j] as i8 as i32;
+        }
+        acc += d * xscales[b] * (sum - 128 * block_sums[row * blocks + b]) as f32;
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn q8_row_dot_avx2(
+    data: &[u8],
+    block_sums: &[i32],
+    row: usize,
+    blocks: usize,
+    xq: &[u8],
+    xscales: &[f32],
+) -> f32 {
+    use std::arch::x86_64::*;
+    let ones16 = _mm256_set1_epi16(1);
+    let mut acc = _mm256_setzero_ps();
+    for b in 0..blocks {
+        let off = (row * blocks + b) * 34;
+        let d = f16_to_f32(u16::from_le_bytes([data[off], data[off + 1]]));
+        let w = _mm256_loadu_si256(data.as_ptr().add(off + 2) as *const __m256i);
+        let x = _mm256_loadu_si256(xq.as_ptr().add(b * 32) as *const __m256i);
+        let pairs = _mm256_maddubs_epi16(x, w);
+        let quads = _mm256_madd_epi16(pairs, ones16);
+        let scale = d * xscales[b];
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(scale), _mm256_cvtepi32_ps(quads), acc);
+        acc = _mm256_add_ps(
+            acc,
+            _mm256_set_ps(
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                -128.0 * scale * block_sums[row * blocks + b] as f32,
+            ),
+        );
+    }
+    let hi = _mm256_extractf128_ps(acc, 1);
+    let lo = _mm256_castps256_ps128(acc);
+    let sum = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehl_ps(sum, sum);
+    let sums = _mm_add_ps(sum, shuf);
+    let shuf2 = _mm_shuffle_ps(sums, sums, 1);
+    _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+}
+
+struct Layer {
+    attn_norm: Vec<f32>,
+    wq: Mat,
+    wk: Mat,
+    wv: Mat,
+    wo: Mat,
+    bq: Vec<f32>,
+    bk: Vec<f32>,
+    bv: Vec<f32>,
+    ffn_norm: Vec<f32>,
+    // FFN from GGUF when no .ggt supplied.
+    ffn: Option<(Mat, Mat, Mat)>,
+}
+
+pub struct Model {
+    pub tokenizer: Tokenizer,
+    hidden: usize,
+    layers: Vec<Layer>,
+    kv_heads: usize,
+    heads: usize,
+    head_dim: usize,
+    rope_base: f32,
+    rms_eps: f32,
+    embedding: Mat,
+    lm_head: Option<Mat>,
+    output_norm: Vec<f32>,
+    ggt: Option<(GgtFile, Vec<Vec<u8>>)>,
+    threads: usize,
+}
+
+fn read_tensor_raw(path: &Path, g: &GgufFile, t: &TensorInfo) -> io::Result<Vec<u8>> {
+    let bytes = t
+        .bytes()
+        .ok_or_else(|| invalid(format!("tensor {} size unknown", t.name)))?;
+    let mut f = File::open(path)?;
+    f.seek(SeekFrom::Start(g.data_start + t.offset))?;
+    let mut raw = vec![0u8; bytes as usize];
+    f.read_exact(&mut raw)?;
+    Ok(raw)
+}
+
+impl Model {
+    pub fn load(gguf_path: &Path, ggt_path: Option<&Path>, threads: usize) -> io::Result<Model> {
+        let g = gguf::parse(gguf_path)?;
+        let arch = g.meta("general.architecture").unwrap_or("");
+        if arch != "qwen2" {
+            return Err(invalid(format!(
+                "engine supports qwen2 for now, got {arch}"
+            )));
+        }
+        let meta_usize =
+            |key: &str, default: usize| g.meta(key).and_then(|v| v.parse().ok()).unwrap_or(default);
+        let hidden = meta_usize("qwen2.embedding_length", 0);
+        let layer_count = meta_usize("qwen2.block_count", 0);
+        let heads = meta_usize("qwen2.attention.head_count", 0);
+        let kv_heads = meta_usize("qwen2.attention.head_count_kv", heads);
+        let head_dim = if heads > 0 { hidden / heads } else { 0 };
+        let rope_base: f32 = g
+            .meta("qwen2.rope.freq_base")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10000.0);
+        let rms_eps: f32 = g
+            .meta("qwen2.attention.layer_norm_rms_epsilon")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1e-6);
+
+        let find = |name: &str| -> io::Result<&TensorInfo> {
+            g.tensors
+                .iter()
+                .find(|t| t.name == name)
+                .ok_or_else(|| invalid(format!("missing tensor {name}")))
+        };
+        let load_vec = |name: &str| -> io::Result<Vec<f32>> {
+            let t = find(name)?;
+            let raw = read_tensor_raw(gguf_path, &g, t)?;
+            dequantize(t.ggml_type, &raw, t.elements() as usize)
+                .ok_or_else(|| invalid(format!("unsupported type for {name}")))
+        };
+        // GGUF dims are [cols, rows]; matrix row r is contiguous.
+        let load_mat = |name: &str| -> io::Result<Mat> {
+            let t = find(name)?;
+            if t.dims.len() != 2 {
+                return Err(invalid(format!("{name} not 2D")));
+            }
+            let cols = t.dims[0] as usize;
+            let rows = t.dims[1] as usize;
+            let raw = read_tensor_raw(gguf_path, &g, t)?;
+            let values = dequantize(t.ggml_type, &raw, rows * cols)
+                .ok_or_else(|| invalid(format!("unsupported type for {name}")))?;
+            Ok(Mat::from_f32(rows, cols, &values))
+        };
+
+        let embedding = load_mat("token_embd.weight")?;
+        // Some Qwen2 models (0.5B) have a separate output.weight;
+        // others (1.5B) tie the LM head to the embedding.
+        let lm_head = if g.tensors.iter().any(|t| t.name == "output.weight") {
+            Some(load_mat("output.weight")?)
+        } else {
+            None
+        };
+        let output_norm = load_vec("output_norm.weight")?;
+
+        let ggt = match ggt_path {
+            Some(p) => {
+                let file = converter::open_ggt(p)?;
+                let mut f = File::open(p)?;
+                let mut raws = Vec::new();
+                for dir in &file.layers {
+                    f.seek(SeekFrom::Start(dir.offset))?;
+                    let mut raw = vec![0u8; dir.tiles as usize * dir.tile_bytes as usize];
+                    f.read_exact(&mut raw)?;
+                    raws.push(raw);
+                }
+                Some((file, raws))
+            }
+            None => None,
+        };
+
+        let mut layers = Vec::with_capacity(layer_count);
+        for i in 0..layer_count {
+            let ffn = if ggt.is_none() {
+                Some((
+                    load_mat(&format!("blk.{i}.ffn_gate.weight"))?,
+                    load_mat(&format!("blk.{i}.ffn_up.weight"))?,
+                    load_mat(&format!("blk.{i}.ffn_down.weight"))?,
+                ))
+            } else {
+                None
+            };
+            layers.push(Layer {
+                attn_norm: load_vec(&format!("blk.{i}.attn_norm.weight"))?,
+                wq: load_mat(&format!("blk.{i}.attn_q.weight"))?,
+                wk: load_mat(&format!("blk.{i}.attn_k.weight"))?,
+                wv: load_mat(&format!("blk.{i}.attn_v.weight"))?,
+                wo: load_mat(&format!("blk.{i}.attn_output.weight"))?,
+                bq: load_vec(&format!("blk.{i}.attn_q.bias")).unwrap_or_default(),
+                bk: load_vec(&format!("blk.{i}.attn_k.bias")).unwrap_or_default(),
+                bv: load_vec(&format!("blk.{i}.attn_v.bias")).unwrap_or_default(),
+                ffn_norm: load_vec(&format!("blk.{i}.ffn_norm.weight"))?,
+                ffn,
+            });
+        }
+
+        Ok(Model {
+            tokenizer: Tokenizer::from_gguf(&g),
+            hidden,
+            layers,
+            kv_heads,
+            heads,
+            head_dim,
+            rope_base,
+            rms_eps,
+            embedding,
+            lm_head,
+            output_norm,
+            ggt,
+            threads: threads.max(1),
+        })
+    }
+
+    fn rms_norm(&self, x: &[f32], weight: &[f32]) -> Vec<f32> {
+        let rms = (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32 + self.rms_eps).sqrt();
+        x.iter().zip(weight).map(|(v, w)| v / rms * w).collect()
+    }
+
+    fn apply_rope(&self, vec: &mut [f32], pos: usize, heads: usize) {
+        if std::env::var("TILEGGUF_ROPE").is_ok_and(|v| v == "adjacent") {
+            for h in 0..heads {
+                let base = h * self.head_dim;
+                for i in 0..self.head_dim / 2 {
+                    let freq = 1.0 / self.rope_base.powf(2.0 * i as f32 / self.head_dim as f32);
+                    let angle = pos as f32 * freq;
+                    let (sin, cos) = angle.sin_cos();
+                    let x0 = vec[base + 2 * i];
+                    let x1 = vec[base + 2 * i + 1];
+                    vec[base + 2 * i] = x0 * cos - x1 * sin;
+                    vec[base + 2 * i + 1] = x0 * sin + x1 * cos;
+                }
+            }
+            return;
+        }
+        // NEOX style: rotate pairs (i, i + head_dim/2).
+        let half = self.head_dim / 2;
+        for h in 0..heads {
+            let base = h * self.head_dim;
+            for i in 0..half {
+                let freq = 1.0 / self.rope_base.powf(2.0 * i as f32 / self.head_dim as f32);
+                let angle = pos as f32 * freq;
+                let (sin, cos) = angle.sin_cos();
+                let x0 = vec[base + i];
+                let x1 = vec[base + i + half];
+                vec[base + i] = x0 * cos - x1 * sin;
+                vec[base + i + half] = x0 * sin + x1 * cos;
+            }
+        }
+    }
+
+    /// One forward step; kv cache grows by one position.
+    pub fn forward(&self, token: u32, pos: usize, kv: &mut KvCache) -> Vec<f32> {
+        let hidden = self.hidden;
+        let mut x: Vec<f32> = self.embedding.row_f32(token as usize);
+
+        for (li, layer) in self.layers.iter().enumerate() {
+            // Attention block.
+            let h = self.rms_norm(&x, &layer.attn_norm);
+            let mut q = layer.wq.matvec(&h, self.threads);
+            let mut k = layer.wk.matvec(&h, self.threads);
+            let mut v = layer.wv.matvec(&h, self.threads);
+            for (dst, b) in q.iter_mut().zip(&layer.bq) {
+                *dst += b;
+            }
+            for (dst, b) in k.iter_mut().zip(&layer.bk) {
+                *dst += b;
+            }
+            for (dst, b) in v.iter_mut().zip(&layer.bv) {
+                *dst += b;
+            }
+            self.apply_rope(&mut q, pos, self.heads);
+            self.apply_rope(&mut k, pos, self.kv_heads);
+            kv.push(li, &k, &v);
+
+            let group = self.heads / self.kv_heads;
+            let scale = 1.0 / (self.head_dim as f32).sqrt();
+            let mut attn_out = vec![0f32; hidden];
+            for head in 0..self.heads {
+                let kv_head = head / group;
+                let q_head = &q[head * self.head_dim..(head + 1) * self.head_dim];
+                let seq = kv.len(li);
+                let mut scores = vec![0f32; seq];
+                for t in 0..seq {
+                    let k_vec = kv.k(li, t, kv_head, self.head_dim);
+                    scores[t] = q_head.iter().zip(k_vec).map(|(a, b)| a * b).sum::<f32>() * scale;
+                }
+                let max = scores.iter().fold(f32::MIN, |m, s| m.max(*s));
+                let mut sum = 0f32;
+                for s in scores.iter_mut() {
+                    *s = (*s - max).exp();
+                    sum += *s;
+                }
+                for s in scores.iter_mut() {
+                    *s /= sum;
+                }
+                for t in 0..seq {
+                    let v_vec = kv.v(li, t, kv_head, self.head_dim);
+                    for d in 0..self.head_dim {
+                        attn_out[head * self.head_dim + d] += scores[t] * v_vec[d];
+                    }
+                }
+            }
+            let projected = layer.wo.matvec(&attn_out, self.threads);
+            for i in 0..hidden {
+                x[i] += projected[i];
+            }
+
+            // FFN block.
+            let h = self.rms_norm(&x, &layer.ffn_norm);
+            let ffn_out = if let Some((ggt, raws)) = &self.ggt {
+                converter::ffn_tiles_single(
+                    &raws[li],
+                    &h,
+                    hidden,
+                    ggt.tile_neurons,
+                    ggt.layers[li].tiles as usize,
+                    self.threads,
+                    ggt.version,
+                )
+            } else {
+                let (gate, up, down) = layer.ffn.as_ref().unwrap();
+                let g = gate.matvec(&h, self.threads);
+                let u = up.matvec(&h, self.threads);
+                let a: Vec<f32> = g
+                    .iter()
+                    .zip(&u)
+                    .map(|(gv, uv)| gv / (1.0 + (-gv).exp()) * uv)
+                    .collect();
+                // down dims [intermediate, hidden]: rows=hidden.
+                down.matvec(&a, self.threads)
+            };
+            for i in 0..hidden {
+                x[i] += ffn_out[i];
+            }
+        }
+
+        let h = self.rms_norm(&x, &self.output_norm);
+        match &self.lm_head {
+            Some(head) => head.matvec(&h, self.threads),
+            None => self.embedding.matvec(&h, self.threads),
+        }
+    }
+
+    pub fn generate(
+        &self,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        mut on_token: impl FnMut(u32),
+    ) -> Vec<u32> {
+        let mut kv = KvCache::new(self.layers.len(), self.kv_heads * self.head_dim);
+        let mut logits = Vec::new();
+        for (pos, &token) in prompt_ids.iter().enumerate() {
+            logits = self.forward(token, pos, &mut kv);
+        }
+        let mut generated = Vec::new();
+        let mut pos = prompt_ids.len();
+        for _ in 0..max_tokens {
+            let next = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .map(|(i, _)| i as u32)
+                .unwrap_or(self.tokenizer.eos_id);
+            if next == self.tokenizer.eos_id {
+                break;
+            }
+            generated.push(next);
+            on_token(next);
+            logits = self.forward(next, pos, &mut kv);
+            pos += 1;
+        }
+        generated
+    }
+}
+
+pub struct KvCache {
+    k: Vec<Vec<f32>>,
+    v: Vec<Vec<f32>>,
+    kv_dim: usize,
+}
+
+impl KvCache {
+    fn new(layers: usize, kv_dim: usize) -> Self {
+        KvCache {
+            k: vec![Vec::new(); layers],
+            v: vec![Vec::new(); layers],
+            kv_dim,
+        }
+    }
+    fn push(&mut self, layer: usize, k: &[f32], v: &[f32]) {
+        self.k[layer].extend_from_slice(k);
+        self.v[layer].extend_from_slice(v);
+    }
+    fn len(&self, layer: usize) -> usize {
+        self.k[layer].len() / self.kv_dim
+    }
+    fn k(&self, layer: usize, t: usize, head: usize, head_dim: usize) -> &[f32] {
+        let start = t * self.kv_dim + head * head_dim;
+        &self.k[layer][start..start + head_dim]
+    }
+    fn v(&self, layer: usize, t: usize, head: usize, head_dim: usize) -> &[f32] {
+        let start = t * self.kv_dim + head * head_dim;
+        &self.v[layer][start..start + head_dim]
+    }
+}

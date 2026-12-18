@@ -54,6 +54,8 @@ impl TensorInfo {
 pub struct GgufFile {
     pub version: u32,
     pub metadata: Vec<(String, String)>,
+    pub tokenizer_tokens: Vec<String>,
+    pub tokenizer_merges: Vec<String>,
     pub tensors: Vec<TensorInfo>,
     pub alignment: u64,
     pub data_start: u64,
@@ -204,7 +206,11 @@ fn invalid(msg: &str) -> io::Error {
 
 /// Read one metadata value; returns a display string for scalars/strings,
 /// and a short summary for arrays (tokenizer vocab can be huge).
-fn read_value<R: Read + Seek>(r: &mut Reader<R>, value_type: u32) -> io::Result<String> {
+fn read_value<R: Read + Seek>(
+    r: &mut Reader<R>,
+    value_type: u32,
+    capture: Option<&mut Vec<String>>,
+) -> io::Result<String> {
     Ok(match value_type {
         0 => r.u8()?.to_string(),
         1 => (r.u8()? as i8).to_string(),
@@ -218,9 +224,15 @@ fn read_value<R: Read + Seek>(r: &mut Reader<R>, value_type: u32) -> io::Result<
         9 => {
             let elem_type = r.u32()?;
             let len = r.u64()?;
-            // Skip elements without materializing them.
-            for _ in 0..len {
-                skip_value(r, elem_type)?;
+            if let Some(out) = capture {
+                out.reserve(len as usize);
+                for _ in 0..len {
+                    out.push(r.string()?);
+                }
+            } else {
+                for _ in 0..len {
+                    skip_value(r, elem_type)?;
+                }
             }
             format!("[array of {len}]")
         }
@@ -276,10 +288,17 @@ pub fn parse_reader<R: Read + Seek>(inner: R, file_size: u64) -> io::Result<Gguf
 
     let mut metadata = Vec::new();
     let mut alignment = 32u64;
+    let mut tokenizer_tokens = Vec::new();
+    let mut tokenizer_merges = Vec::new();
     for _ in 0..kv_count {
         let key = r.string()?;
         let value_type = r.u32()?;
-        let value = read_value(&mut r, value_type)?;
+        let capture = match key.as_str() {
+            "tokenizer.ggml.tokens" => Some(&mut tokenizer_tokens),
+            "tokenizer.ggml.merges" => Some(&mut tokenizer_merges),
+            _ => None,
+        };
+        let value = read_value(&mut r, value_type, capture)?;
         if key == "general.alignment" {
             alignment = value.parse().unwrap_or(32);
         }
@@ -311,6 +330,8 @@ pub fn parse_reader<R: Read + Seek>(inner: R, file_size: u64) -> io::Result<Gguf
     Ok(GgufFile {
         version,
         metadata,
+        tokenizer_tokens,
+        tokenizer_merges,
         tensors,
         alignment,
         data_start,
