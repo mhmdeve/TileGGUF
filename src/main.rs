@@ -700,11 +700,36 @@ fn cmd_generate(args: &[String]) {
     let gen_started = std::time::Instant::now();
     let mut count = 0usize;
     let temperature = flag(args, "--temp", 0.0) as f32;
-    let generated = model.generate(&ids, max_tokens, temperature, |token| {
-        count += 1;
-        print!("{}", model.tokenizer.decode(&[token]));
-        let _ = std::io::stdout().flush();
-    });
+    let draft_path = args
+        .iter()
+        .position(|a| a == "--draft")
+        .and_then(|i| args.get(i + 1));
+    let draft_ggt = args
+        .iter()
+        .position(|a| a == "--draft-ggt")
+        .and_then(|i| args.get(i + 1));
+    let generated = if let Some(draft_path) = draft_path {
+        let draft = engine::Model::load(
+            Path::new(draft_path),
+            draft_ggt.map(|p| Path::new(p.as_str())),
+            threads,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("draft load failed: {e}");
+            std::process::exit(1);
+        });
+        model.generate_draft(&draft, &ids, max_tokens, |token| {
+            count += 1;
+            print!("{}", model.tokenizer.decode(&[token]));
+            let _ = std::io::stdout().flush();
+        })
+    } else {
+        model.generate(&ids, max_tokens, temperature, |token| {
+            count += 1;
+            print!("{}", model.tokenizer.decode(&[token]));
+            let _ = std::io::stdout().flush();
+        })
+    };
     println!();
     let elapsed = gen_started.elapsed().as_secs_f64();
     eprintln!(

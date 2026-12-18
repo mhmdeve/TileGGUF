@@ -422,3 +422,14 @@ TILEGGUF_MLOCK=1: RLIMIT_MEMLOCK hard limit 8MB on the
 Kubuntu machine, mlockall(FUTURE) breaks allocations.
 Guarded: pin only when limit >2GB, else print the sudo
 prlimit/setcap command for the machine owner.
+
+## 24. Draft-model speculative rejected on this hardware (2026-12-18)
+
+Qwen2.5-0.5B draft for Coder-1.5B main, propose 4:
+acceptance 39/84 (46%), ~2.9 tokens/verify round, but
+2.31 tok/s vs ~3.3 normal. Draft alone is ~100ms/token
+(9.7 GPU / 10.2 CPU tok/s): 152k vocab head + FFN make
+the "small" draft too expensive vs main ~300ms/token
+under current clocks. Kept opt-in --draft/--draft-ggt;
+needs a much cheaper draft (head-pruned or layer-skip)
+to win here.

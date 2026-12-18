@@ -1493,6 +1493,75 @@ impl Model {
         }
         generated
     }
+    /// Draft-model speculative decoding (greedy). Draft proposes
+    /// up to 4 tokens; main verifies in one batched forward.
+    /// Output is identical to main-model greedy.
+    pub fn generate_draft(
+        &self,
+        draft: &Model,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        mut on_token: impl FnMut(u32),
+    ) -> Vec<u32> {
+        let mut kv = KvCache::new(self.layers.len(), self.kv_heads * self.head_dim);
+        let mut draft_kv = KvCache::new(draft.layers.len(), draft.kv_heads * draft.head_dim);
+        let mut logits = Vec::new();
+        for (pos, &token) in prompt_ids.iter().enumerate() {
+            logits = self.forward(token, pos, &mut kv);
+            draft.forward(token, pos, &mut draft_kv);
+        }
+        let mut generated = Vec::new();
+        let mut pos = prompt_ids.len();
+        let (mut proposed, mut accepted_total) = (0usize, 0usize);
+        let mut next = argmax(&logits).unwrap_or(self.tokenizer.eos_id);
+        while generated.len() < max_tokens {
+            if next == self.tokenizer.eos_id {
+                break;
+            }
+            generated.push(next);
+            on_token(next);
+            if generated.len() >= max_tokens {
+                break;
+            }
+            // Draft proposes from `next` at position pos.
+            let mut proposal = Vec::new();
+            let mut dlogits = draft.forward(next, pos, &mut draft_kv);
+            for i in 0..4 {
+                let d = argmax(&dlogits).unwrap_or(draft.tokenizer.eos_id);
+                proposal.push(d);
+                if i < 3 {
+                    dlogits = draft.forward(d, pos + 1 + i, &mut draft_kv);
+                }
+            }
+            proposed += proposal.len();
+            let mut batch_tokens = vec![next];
+            batch_tokens.extend_from_slice(&proposal);
+            let batch_logits = self.forward_batch(&batch_tokens, pos, &mut kv);
+            let mut accepted = 0usize;
+            for (i, d) in proposal.iter().enumerate() {
+                if generated.len() >= max_tokens {
+                    break;
+                }
+                let predicted = argmax(&batch_logits[i]).unwrap_or(self.tokenizer.eos_id);
+                if predicted != *d {
+                    break;
+                }
+                accepted += 1;
+                accepted_total += 1;
+                if *d == self.tokenizer.eos_id {
+                    break;
+                }
+                generated.push(*d);
+                on_token(*d);
+            }
+            kv.truncate(pos + 1 + accepted);
+            draft_kv.truncate(pos + 1 + accepted);
+            next = argmax(&batch_logits[accepted]).unwrap_or(self.tokenizer.eos_id);
+            pos += 1 + accepted;
+        }
+        eprintln!("draft speculative: proposed {proposed}, accepted {accepted_total}");
+        generated
+    }
 }
 
 pub struct KvCache {
