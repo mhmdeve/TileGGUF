@@ -79,4 +79,6 @@ set thrashes to zero hits — cache sizing is a cliff, not a knob.
 
 ## License
 
+Apache License 2.0 — see [LICENSE](LICENSE). Copyright 2026 Muhammad Hamza Mushtaq (mhmdeve).
+
 MIT OR Apache-2.0
