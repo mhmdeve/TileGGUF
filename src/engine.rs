@@ -359,6 +359,29 @@ impl MatQ4 {
         MatQ4 { rows, cols, data }
     }
 
+    /// Repack Q4_0 blocks into GPU packed layout: sequential
+    /// nibbles (u32 per 8 values) + separate f16 scales.
+    fn to_packed(&self) -> (Vec<u8>, Vec<u16>) {
+        let blocks = self.cols / 32;
+        let row_bytes = blocks * 18;
+        let mut packed = vec![0u8; self.rows * self.cols / 2];
+        let mut scales = vec![0u16; self.rows * blocks];
+        for r in 0..self.rows {
+            for b in 0..blocks {
+                let off = r * row_bytes + b * 18;
+                scales[r * blocks + b] = u16::from_le_bytes([self.data[off], self.data[off + 1]]);
+                // Q4_0 byte j holds values j (low) and j+16 (high).
+                for j in 0..16 {
+                    let byte = self.data[off + 2 + j];
+                    let base = r * (self.cols / 2) + b * 16;
+                    packed[base + j / 2] |= (byte & 0x0f) << ((j % 2) * 4);
+                    packed[base + 8 + j / 2] |= (byte >> 4) << ((j % 2) * 4);
+                }
+            }
+        }
+        (packed, scales)
+    }
+
     fn matvec(&self, x: &[f32], threads: usize) -> Vec<f32> {
         let q8x = converter::Q8Input::quantize(x);
         let row_bytes = self.cols / 32 * 18;
@@ -626,6 +649,12 @@ pub struct Model {
     output_norm: Vec<f32>,
     ggt: Option<(GgtFile, Vec<Vec<u8>>)>,
     threads: usize,
+    #[cfg(target_os = "linux")]
+    gpu: Option<std::sync::Mutex<Box<crate::gpu::GpuMatvec>>>,
+    #[cfg(target_os = "linux")]
+    gpu_head: Option<usize>,
+    #[cfg(target_os = "linux")]
+    gpu_ffn: Option<Vec<(usize, usize, usize)>>,
 }
 
 fn read_tensor_raw(path: &Path, g: &GgufFile, t: &TensorInfo) -> io::Result<Vec<u8>> {
@@ -773,6 +802,8 @@ impl Model {
             });
         }
 
+        #[cfg(target_os = "linux")]
+        let (gpu, gpu_head, gpu_ffn) = build_gpu(&lm_head, &ggt, hidden);
         Ok(Model {
             tokenizer: Tokenizer::from_gguf(&g),
             hidden,
@@ -787,6 +818,12 @@ impl Model {
             output_norm,
             ggt,
             threads: threads.max(1),
+            #[cfg(target_os = "linux")]
+            gpu,
+            #[cfg(target_os = "linux")]
+            gpu_head,
+            #[cfg(target_os = "linux")]
+            gpu_ffn,
         })
     }
 
@@ -888,7 +925,9 @@ impl Model {
             let ffn_started = std::time::Instant::now();
             // FFN block.
             let h = self.rms_norm(&x, &layer.ffn_norm);
-            let ffn_out = if let Some((ggt, raws)) = &self.ggt {
+            let ffn_out = if let Some(out) = self.gpu_ffn_forward(li, &h) {
+                out
+            } else if let Some((ggt, raws)) = &self.ggt {
                 converter::ffn_tiles_single(
                     &raws[li],
                     &h,
@@ -918,9 +957,63 @@ impl Model {
 
         let h = self.rms_norm(&x, &self.output_norm);
         let head_started = std::time::Instant::now();
-        let logits = self.lm_head.matvec(&h, self.threads);
+        let logits = self
+            .gpu_head_forward(&h)
+            .unwrap_or_else(|| self.lm_head.matvec(&h, self.threads));
         profile_add(&PROFILE_HEAD_NS, head_started);
         logits
+    }
+
+    #[cfg(target_os = "linux")]
+    fn gpu_head_forward(&self, h: &[f32]) -> Option<Vec<f32>> {
+        let (gpu, id) = (self.gpu.as_ref()?, self.gpu_head?);
+        let mut logits = vec![0f32; self.lm_head.rows];
+        gpu.lock().unwrap().matvec(id, h, &mut logits).ok()?;
+        Some(logits)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn gpu_head_forward(&self, _h: &[f32]) -> Option<Vec<f32>> {
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn gpu_ffn_forward(&self, layer: usize, h: &[f32]) -> Option<Vec<f32>> {
+        let gpu = self.gpu.as_ref()?;
+        let (gate_id, up_id, down_id) = self.gpu_ffn.as_ref()?[layer];
+        let intermediate = self.ggt.as_ref()?.0.intermediate;
+        let mut g = vec![0f32; intermediate];
+        let mut u = vec![0f32; intermediate];
+        let mut out = vec![0f32; self.hidden];
+        let mut gpu = gpu.lock().unwrap();
+        gpu.matvec(gate_id, h, &mut g).ok()?;
+        gpu.matvec(up_id, h, &mut u).ok()?;
+        // Dynamic sparsity: zero tiny activations (same threshold
+        // as CPU path); GPU still reads down weights, but the
+        // multiply-adds vanish and quality matches CPU default.
+        let skip_a: f32 = std::env::var("TILEGGUF_SKIP_A")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.03);
+        let a: Vec<f32> = g
+            .iter()
+            .zip(&u)
+            .map(|(gv, uv)| {
+                let act = gv / (1.0 + (-gv).exp()) * uv;
+                if act.abs() < skip_a {
+                    0.0
+                } else {
+                    act
+                }
+            })
+            .collect();
+        gpu.matvec(down_id, &a, &mut out).ok()?;
+        Some(out)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn gpu_ffn_forward(&self, _layer: usize, _h: &[f32]) -> Option<Vec<f32>> {
+        None
     }
 
     /// Perplexity of `ids` under the model (teacher forcing).
@@ -1079,4 +1172,154 @@ mod tests {
             assert_eq!(v, wv.matvec(&x, 4));
         }
     }
+
+    #[test]
+    fn packed_layout_matches_q4_matvec() {
+        let (rows, cols) = (13, 96);
+        let vals = values(rows, cols, 7.0);
+        let m = MatQ4::from_f32(rows, cols, &vals);
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.07).sin()).collect();
+        let (packed, scales) = m.to_packed();
+        // Scalar packed matvec, same math as the GPU shader.
+        let mut y = vec![0f32; rows];
+        for r in 0..rows {
+            for b in 0..cols / 32 {
+                let d = f16_to_f32(scales[r * (cols / 32) + b]);
+                let mut acc = 0f32;
+                for j in 0..32 {
+                    let byte = packed[r * (cols / 2) + b * 16 + j / 2];
+                    let q = if j % 2 == 0 { byte & 0x0f } else { byte >> 4 };
+                    acc += (q as f32 - 8.0) * x[b * 32 + j];
+                }
+                y[r] += d * acc;
+            }
+        }
+        let cpu = m.matvec(&x, 1);
+        for (a, b) in y.iter().zip(&cpu) {
+            assert!((a - b).abs() < 0.05, "packed {a} vs cpu {b}");
+        }
+    }
+}
+
+/// Build GPU packed matrices when TILEGGUF_GPU=1 (Linux/Vulkan).
+/// TILEGGUF_GPU_HEAD=0 / TILEGGUF_GPU_FFN=0 disable parts.
+/// Any failure falls back to CPU silently (reported on stderr).
+#[cfg(target_os = "linux")]
+#[inline(never)]
+fn build_gpu(
+    lm_head: &MatQ4,
+    ggt: &Option<(GgtFile, Vec<Vec<u8>>)>,
+    hidden: usize,
+) -> (
+    Option<std::sync::Mutex<Box<crate::gpu::GpuMatvec>>>,
+    Option<usize>,
+    Option<Vec<(usize, usize, usize)>>,
+) {
+    if !std::env::var("TILEGGUF_GPU").is_ok_and(|v| v == "1") {
+        return (None, None, None);
+    }
+    let want_head = !std::env::var("TILEGGUF_GPU_HEAD").is_ok_and(|v| v == "0");
+    let want_ffn = !std::env::var("TILEGGUF_GPU_FFN").is_ok_and(|v| v == "0") && ggt.is_some();
+    let intermediate = ggt.as_ref().map(|(g, _)| g.intermediate).unwrap_or(0);
+    let max_rows = lm_head.rows.max(intermediate).max(hidden);
+    let max_cols = intermediate.max(hidden);
+    let layer_count = ggt.as_ref().map(|(g, _)| g.layers.len()).unwrap_or(0);
+    let mut gpu = match crate::gpu::GpuMatvec::new(max_rows, max_cols, 1 + layer_count * 3) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("GPU unavailable ({e}); using CPU");
+            return (None, None, None);
+        }
+    };
+    eprintln!("GPU backend: {}", gpu.device_name());
+    let mut head_id = None;
+    if want_head {
+        let (packed, scales) = lm_head.to_packed();
+        match gpu.upload(lm_head.rows, lm_head.cols, &packed, &scales) {
+            Ok(id) => head_id = Some(id),
+            Err(e) => eprintln!("GPU LM head upload failed ({e}); CPU head"),
+        }
+    }
+    let mut ffn_ids = None;
+    if want_ffn {
+        let (file, raws) = ggt.as_ref().unwrap();
+        let row_bytes = hidden / 32 * 18;
+        let mut ids = Vec::with_capacity(layer_count);
+        let mut ok = true;
+        for (li, raw) in raws.iter().enumerate() {
+            // Gate/up rows in sorted-neuron order from tiles.
+            let extract = |section: usize| -> MatQ4 {
+                let mut data = vec![0u8; intermediate * row_bytes];
+                for neuron in 0..intermediate {
+                    let tile = neuron / file.tile_neurons;
+                    let slot = neuron % file.tile_neurons;
+                    let start = if file.version == 3 {
+                        tile * file.layers[li].tile_bytes as usize
+                            + slot * 3 * row_bytes
+                            + section * row_bytes
+                    } else {
+                        tile * file.layers[li].tile_bytes as usize
+                            + section * file.tile_neurons * row_bytes
+                            + slot * row_bytes
+                    };
+                    data[neuron * row_bytes..(neuron + 1) * row_bytes]
+                        .copy_from_slice(&raw[start..start + row_bytes]);
+                }
+                MatQ4 {
+                    rows: intermediate,
+                    cols: hidden,
+                    data,
+                }
+            };
+            let gate = extract(0);
+            let up = extract(1);
+            // Down: transpose [intermediate][hidden] neuron rows
+            // into [hidden][intermediate] and requantize Q4.
+            let mut down_t = vec![0f32; hidden * intermediate];
+            for neuron in 0..intermediate {
+                let tile = neuron / file.tile_neurons;
+                let slot = neuron % file.tile_neurons;
+                let start = if file.version == 3 {
+                    tile * file.layers[li].tile_bytes as usize
+                        + slot * 3 * row_bytes
+                        + 2 * row_bytes
+                } else {
+                    tile * file.layers[li].tile_bytes as usize
+                        + 2 * file.tile_neurons * row_bytes
+                        + slot * row_bytes
+                };
+                let row = dequantize(2, &raw[start..start + row_bytes], hidden).unwrap_or_default();
+                for (h, v) in row.iter().enumerate() {
+                    down_t[h * intermediate + neuron] = *v;
+                }
+            }
+            let down = MatQ4::from_rows(hidden, intermediate, |r| {
+                down_t[r * intermediate..(r + 1) * intermediate].to_vec()
+            });
+            let upload = |gpu: &mut crate::gpu::GpuMatvec, m: &MatQ4| {
+                let (packed, scales) = m.to_packed();
+                gpu.upload(m.rows, m.cols, &packed, &scales)
+            };
+            match (
+                upload(&mut gpu, &gate),
+                upload(&mut gpu, &up),
+                upload(&mut gpu, &down),
+            ) {
+                (Ok(a), Ok(b), Ok(c)) => ids.push((a, b, c)),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            ffn_ids = Some(ids);
+        } else {
+            eprintln!("GPU FFN upload failed; CPU FFN");
+        }
+    }
+    if head_id.is_none() && ffn_ids.is_none() {
+        return (None, None, None);
+    }
+    (Some(std::sync::Mutex::new(Box::new(gpu))), head_id, ffn_ids)
 }

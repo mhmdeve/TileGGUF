@@ -335,3 +335,24 @@ vec4 input loads, dot products) vs naive Q4_0-block shader,
 The iGPU now beats CPU effective bandwidth (~5.2 GB/s) on
 matvec shapes. Next: persistent GPU buffers + unified
 CPU+GPU split (all resources together, per Hamza's goal).
+
+## 16. GPU integration first end-to-end (2026-12-18, Kubuntu)
+
+Persistent packed matrices (TILEGGUF_GPU=1), interleaved
+60-token generation, Coder 1.5B:
+- CPU: 5.14/5.04 tok/s (attn 38-39, FFN 132-135, head 24-25)
+- GPU LM head only: 5.09 tok/s (head 18.9 ms; bench was
+  10 ms, dispatch + logits copy adds the rest)
+- GPU full FFN+head: 3.97/3.98 tok/s (FFN 199-200 ms vs
+  CPU 132-135). Bench shapes repeat one matrix (cache-hot);
+  streaming 28 layers of distinct weights drops GPU to
+  ~3.3 GB/s effective, below CPU ~4.9 GB/s.
+
+Conclusion: full GPU offload loses on this iGPU; the win is
+unified split - GPU and CPU computing different neuron tiles
+in parallel (next step). GPU path stays opt-in.
+
+Bug found en route: VkPhysicalDeviceProperties limits field
+needs 8-byte alignment ([u64;63] not [u8;504]); wrong size
+let the driver write past the struct and corrupt the stack,
+segfaulting release builds only.
