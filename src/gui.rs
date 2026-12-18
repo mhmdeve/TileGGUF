@@ -118,6 +118,11 @@ fn route(path: &str, body: &str) -> (&'static str, String) {
         "/api/chat/chats" => ("application/json", chat_list()),
         "/api/chat/open" => ("application/json", chat_open(body)),
         "/api/chat/delete" => ("application/json", chat_delete(body)),
+        "/api/chat/stop" => {
+            crate::engine::request_stop();
+            ("application/json", "{\"ok\":true}".into())
+        }
+        "/api/chat/rename" => ("application/json", chat_rename(body)),
         _ => ("application/json", "{\"error\":\"not found\"}".to_string()),
     }
 }
@@ -313,7 +318,7 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
 .copybtn:hover{background:#3a3a3a}
 .codeblock pre{margin:0;padding:14px;overflow-x:auto}
 .codeblock code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13.5px;line-height:1.55;color:#e6edf3;white-space:pre}
-.meta{font-size:11px;color:var(--muted);margin-top:6px}
+.mdh{margin:14px 0 6px}.mdlist{margin:6px 0 10px;padding-left:22px}.mdlist li{margin:3px 0}.mdtable{border-collapse:collapse;margin:10px 0;font-size:13.5px}.mdtable th,.mdtable td{border:1px solid var(--border);padding:6px 10px;text-align:left}.mdtable th{background:var(--panel)}.meta{font-size:11px;color:var(--muted);margin-top:6px}
 .empty{text-align:center;color:var(--muted);margin-top:18vh}
 .empty h2{color:var(--text);font-size:26px;font-weight:600}
 .composer-wrap{padding:10px 16px 18px}
@@ -329,6 +334,7 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
 <aside>
 <h1>TileGGUF</h1>
 <button class="newchat" id="new_chat">＋ New chat</button>
+<input type="text" id="chat_search" placeholder="Search chats…">
 <div id="chat_list" class="chat-list"></div>
 <button class="newchat" id="open_settings">⚙ Settings</button>
 </aside>
@@ -359,7 +365,7 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
 <div class="composer-wrap">
 <div class="composer">
 <textarea id="input" rows="1" placeholder="Message TileGGUF…"></textarea>
-<button class="sendbtn" id="send_btn" title="Send">↑</button>
+<button class="sendbtn" id="stop_btn" title="Stop" hidden>■</button><button class="sendbtn" id="send_btn" title="Send">↑</button>
 </div>
 <div class="disclaimer">TileGGUF runs locally on your CPU/GPU. Enter to send, Shift+Enter for new line.</div>
 </div>
@@ -392,10 +398,35 @@ function renderMd(text){
 }
 function renderText(t){
   if(!t.trim()) return '';
-  return t.split(/\n{2,}/).map(p=>'<p>'+escHtml(p)
+  const inline=x=>escHtml(x)
     .replace(/`([^`]+)`/g,'<code class="inline">$1</code>')
     .replace(/\*\*([^*]+)\*\*/g,'<b>$1</b>')
-    .replace(/\n/g,'<br>')+'</p>').join('');
+    .replace(/\*([^*]+)\*/g,'<i>$1</i>');
+  let html='',list=null,table=[];
+  const flushList=()=>{if(list){html+=`</${list}>`;list=null;}};
+  const flushTable=()=>{
+    if(table.length>=2){
+      const head=table[0],rows=table.slice(2);
+      html+='<table class="mdtable"><thead><tr>'+head.map(c=>`<th>${inline(c)}</th>`).join('')+'</tr></thead><tbody>'+
+        rows.map(r=>'<tr>'+r.map(c=>`<td>${inline(c)}</td>`).join('')+'</tr>').join('')+'</tbody></table>';
+    }else if(table.length){html+='<p>'+table.map(r=>inline(r.join(' | '))).join('<br>')+'</p>';}
+    table=[];
+  };
+  for(const line of t.split('\n')){
+    const h=line.match(/^(#{1,4})\s+(.*)/);
+    const ul=line.match(/^\s*[-*]\s+(.*)/);
+    const ol=line.match(/^\s*\d+[.)]\s+(.*)/);
+    const isTable=/^\s*\|.*\|\s*$/.test(line);
+    if(isTable){flushList();table.push(line.trim().replace(/^\||\|$/g,'').split('|').map(c=>c.trim()));continue;}
+    flushTable();
+    if(h){flushList();const n=h[1].length+2;html+=`<h${n} class="mdh">${inline(h[2])}</h${n}>`;}
+    else if(ul){if(list!=='ul'){flushList();html+='<ul class="mdlist">';list='ul';}html+=`<li>${inline(ul[1])}</li>`;}
+    else if(ol){if(list!=='ol'){flushList();html+='<ol class="mdlist">';list='ol';}html+=`<li>${inline(ol[1])}</li>`;}
+    else if(line.trim()){flushList();html+=`<p>${inline(line)}</p>`;}
+    else flushList();
+  }
+  flushList();flushTable();
+  return html;
 }
 window.copyCode=btn=>{
   const code=btn.closest('.codeblock').querySelector('code').innerText;
@@ -460,7 +491,7 @@ async function loadChatList(){
     const r=await (await fetch('/api/chat/chats')).json();
     const box=$('chat_list');
     if(!r.chats.length){box.innerHTML='<p class="note">No chats yet</p>';return;}
-    box.innerHTML=r.chats.map(c=>`<div class="chat-item${c.current?' current':''}" data-id="${escHtml(c.id)}"><span>${escHtml(c.title)}</span><button class="chat-del" data-del="${escHtml(c.id)}" title="Delete">🗑</button></div>`).join('');
+    box.innerHTML=r.chats.filter(c=>c.title.toLowerCase().includes(($('chat_search').value||'').toLowerCase())).map(c=>`<div class="chat-item${c.current?' current':''}" data-id="${escHtml(c.id)}"><span title="Double-click to rename">${escHtml(c.title)}</span><button class="chat-del" data-export="${escHtml(c.id)}" title="Export">⬇</button><button class="chat-del" data-del="${escHtml(c.id)}" title="Delete">🗑</button></div>`).join('');
     box.querySelectorAll('.chat-item').forEach(el=>el.addEventListener('click',async e=>{
       if(e.target.dataset.del)return;
       const body=new URLSearchParams({id:el.dataset.id});
@@ -468,9 +499,28 @@ async function loadChatList(){
       if(r.history)renderHistory(r.history);
       loadChatList();
     }));
-    box.querySelectorAll('.chat-del').forEach(btn=>btn.addEventListener('click',async()=>{
+    box.querySelectorAll('[data-del]').forEach(btn=>btn.addEventListener('click',async()=>{
       const body=new URLSearchParams({id:btn.dataset.del});
       await fetch('/api/chat/delete',{method:'POST',body});
+      loadChatList();
+    }));
+    box.querySelectorAll('[data-export]').forEach(btn=>btn.addEventListener('click',async e=>{
+      e.stopPropagation();
+      const body=new URLSearchParams({id:btn.dataset.export});
+      const r=await (await fetch('/api/chat/open',{method:'POST',body})).json();
+      const text=(r.history||[]).map(m=>m.role+': '+m.text).join('\n\n');
+      const a=document.createElement('a');
+      a.href=URL.createObjectURL(new Blob([text],{type:'text/plain'}));
+      a.download=btn.dataset.export+'.txt';a.click();
+      if(r.history)renderHistory(r.history);
+      loadChatList();
+    }));
+    box.querySelectorAll('.chat-item span').forEach(el=>el.addEventListener('dblclick',async()=>{
+      const id=el.parentElement.dataset.id;
+      const title=prompt('Rename chat',el.textContent);
+      if(!title)return;
+      const body=new URLSearchParams({id,title});
+      await fetch('/api/chat/rename',{method:'POST',body});
       loadChatList();
     }));
   }catch(e){}
@@ -485,7 +535,7 @@ let sending=false;
 async function send(){
   const text=$('input').value.trim();
   if(!text||sending)return;
-  sending=true;$('send_btn').disabled=true;
+  sending=true;$('send_btn').disabled=true;$('stop_btn').hidden=false;
   $('input').value='';$('input').style.height='auto';
   addMsg('user',text);
   const bubble=addMsg('assistant','');
@@ -515,10 +565,12 @@ async function send(){
     }
   }catch(e){bubble.textContent='Error: '+e;}
   bubble.classList.remove('cursor');
-  sending=false;$('send_btn').disabled=false;$('input').focus();loadChatList();
+  sending=false;$('send_btn').disabled=false;$('stop_btn').hidden=true;$('input').focus();loadChatList();
   $('msgs').scrollTop=$('msgs').scrollHeight;
 }
 $('send_btn').addEventListener('click',send);
+$('stop_btn').addEventListener('click',()=>fetch('/api/chat/stop',{method:'POST'}));
+$('chat_search').addEventListener('input',loadChatList);
 $('input').addEventListener('keydown',e=>{
   if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}
 });
@@ -814,6 +866,7 @@ fn chat_clear() -> String {
 }
 
 fn chat_send(body: &str) -> String {
+    crate::engine::reset_stop();
     let message = param_str(body, "message");
     let temperature = param(body, "temp", 0.0) as f32;
     let max_tokens = (param(body, "tokens", 256.0) as usize).clamp(1, 2048);
@@ -1115,6 +1168,7 @@ fn chat_config(body: &str) -> String {
 /// Streaming chat: chunked HTTP, one JSON line per token chunk
 /// ({"delta":"..."}), final line {"done":true,...}.
 fn chat_send_stream(stream: &mut std::net::TcpStream, body: &str) -> std::io::Result<()> {
+    crate::engine::reset_stop();
     let message = param_str(body, "message");
     let temperature = param(body, "temp", 0.0) as f32;
     let max_tokens = (param(body, "tokens", 256.0) as usize).clamp(1, 2048);
@@ -1306,11 +1360,13 @@ fn chat_list() -> String {
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let history = read_chat_file(&path);
-                let title = history
-                    .iter()
-                    .find(|(r, _)| r == "user")
-                    .map(|(_, t)| t.chars().take(48).collect::<String>())
-                    .unwrap_or_else(|| "New chat".into());
+                let title = config_get(&format!("title:{id}")).unwrap_or_else(|| {
+                    history
+                        .iter()
+                        .find(|(r, _)| r == "user")
+                        .map(|(_, t)| t.chars().take(48).collect::<String>())
+                        .unwrap_or_else(|| "New chat".into())
+                });
                 items.push((id, title, history.len()));
             }
         }
@@ -1355,5 +1411,15 @@ fn chat_delete(body: &str) -> String {
         st.history.clear();
         st.chat_id = new_chat_id();
     }
+    "{\"ok\":true}".into()
+}
+
+fn chat_rename(body: &str) -> String {
+    let id = param_str(body, "id");
+    let title = param_str(body, "title");
+    if id.is_empty() || id.contains('/') || id.contains("..") || title.trim().is_empty() {
+        return "{\"error\":\"bad rename\"}".into();
+    }
+    save_config(&[(&format!("title:{id}"), title.trim())]);
     "{\"ok\":true}".into()
 }

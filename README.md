@@ -56,9 +56,12 @@ cargo build --release
   max tokens) are saved in `~/.tilegguf/config.json`. Later loads
   reuse the cache — no reconverting unless the source file changes.
   Override the save dir with `TILEGGUF_HOME=/path`.
-- Replies stream token by token; code blocks render with a language
-  header and **Copy code** button; chat history is kept server-side
-  and sent as context. **＋ New chat** clears it.
+- Replies stream token by token with a **Stop** button; code blocks
+  render with a language header and **Copy code** button; markdown
+  lists/headings/tables render properly.
+- Old chats are listed in the sidebar (saved in `~/.tilegguf/chats/`),
+  searchable, renameable (double-click), exportable and deletable.
+  History is sent as context. Last used model auto-loads on startup.
 - Compute selector: **CPU only** or **CPU + GPU**. On integrated
   GPUs CPU-only can be faster — try both.
 
@@ -118,6 +121,7 @@ runs, not single numbers.
 | Variable | Default | Meaning |
 |---|---|---|
 | `TILEGGUF_GPU=0` | on | Force CPU only |
+| `TILEGGUF_GPU_FORCE=1` | off | Keep GPU even if CPU wins calibration |
 | `TILEGGUF_GPU_SPLIT` | `0.10` | GPU share of FFN tiles |
 | `TILEGGUF_SPLIT_AUTO=1` | off | Load-time split calibration |
 | `TILEGGUF_SKIP_A` | `0.03` | Activation sparsity threshold (`0` = off) |
@@ -142,7 +146,7 @@ runs, not single numbers.
    via GPU argmax or CPU head, optional temperature sampling.
 
 Supported GGUF dequantizers: F32/F16/BF16/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/
-Q4_K/Q5_K/Q6_K. Architecture currently Qwen2-family; `.ggt` is an
+Q4_K/Q5_K/Q6_K. Architectures: Qwen2 and Llama family (SmolLM2 verified); `.ggt` is an
 FFN sidecar, generation still needs the source GGUF.
 
 Design notes: [`DESIGN.md`](DESIGN.md). Experiments:

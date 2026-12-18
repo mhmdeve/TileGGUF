@@ -679,6 +679,20 @@ fn profile_add(counter: &std::sync::atomic::AtomicU64, started: std::time::Insta
     }
 }
 
+static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_stop() {
+    STOP_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn reset_stop() {
+    STOP_REQUESTED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn stop_requested() -> bool {
+    STOP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Model {
     pub tokenizer: Tokenizer,
     hidden: usize,
@@ -721,18 +735,22 @@ impl Model {
     pub fn load(gguf_path: &Path, ggt_path: Option<&Path>, threads: usize) -> io::Result<Model> {
         let g = gguf::parse(gguf_path)?;
         let arch = g.meta("general.architecture").unwrap_or("");
-        if arch != "qwen2" {
+        if !matches!(arch, "qwen2" | "llama") {
             return Err(invalid(format!(
-                "engine supports qwen2 for now, got {arch}"
+                "engine supports qwen2/llama for now, got {arch}"
             )));
         }
+        let p = arch; // metadata prefix
         let meta_usize =
             |key: &str, default: usize| g.meta(key).and_then(|v| v.parse().ok()).unwrap_or(default);
-        let hidden = meta_usize("qwen2.embedding_length", 0);
-        let layer_count = meta_usize("qwen2.block_count", 0);
-        let heads = meta_usize("qwen2.attention.head_count", 0);
-        let kv_heads = meta_usize("qwen2.attention.head_count_kv", heads);
-        let head_dim = if heads > 0 { hidden / heads } else { 0 };
+        let hidden = meta_usize(&format!("{p}.embedding_length"), 0);
+        let layer_count = meta_usize(&format!("{p}.block_count"), 0);
+        let heads = meta_usize(&format!("{p}.attention.head_count"), 0);
+        let kv_heads = meta_usize(&format!("{p}.attention.head_count_kv"), heads);
+        let head_dim = meta_usize(
+            &format!("{p}.attention.key_length"),
+            if heads > 0 { hidden / heads } else { 0 },
+        );
         let rope_base: f32 = g
             .meta("qwen2.rope.freq_base")
             .and_then(|v| v.parse().ok())
@@ -1435,7 +1453,7 @@ impl Model {
                     }
                     generated.push(next);
                     on_token(next);
-                    if generated.len() >= max_tokens {
+                    if stop_requested() || generated.len() >= max_tokens {
                         break;
                     }
                     hidden = self.forward_hidden(next, pos, &mut kv);
@@ -1468,7 +1486,7 @@ impl Model {
             }
             generated.push(next);
             on_token(next);
-            if generated.len() >= max_tokens {
+            if stop_requested() || generated.len() >= max_tokens {
                 break;
             }
             // Prompt-lookup speculative decoding (greedy): propose
@@ -1814,6 +1832,37 @@ fn build_gpu(
         match gpu.upload(lm_head.rows, lm_head.cols, &packed, &scales) {
             Ok(id) => head_id = Some(id),
             Err(e) => eprintln!("GPU LM head upload failed ({e}); CPU head"),
+        }
+    }
+    // Auto-calibration: if CPU LM head beats GPU head clearly
+    // (typical iGPU after f16 fix), GPU dispatch is overhead —
+    // run CPU only. Override with TILEGGUF_GPU_FORCE=1 or an
+    // explicit TILEGGUF_GPU_SPLIT.
+    if head_id.is_some()
+        && !std::env::var("TILEGGUF_GPU_FORCE").is_ok_and(|v| v == "1")
+        && std::env::var("TILEGGUF_GPU_SPLIT").is_err()
+    {
+        let x: Vec<f32> = (0..hidden).map(|i| ((i % 13) as f32 - 6.0) / 6.0).collect();
+        let cpu_started = std::time::Instant::now();
+        for _ in 0..3 {
+            let _ = lm_head.matvec(&x, threads);
+        }
+        let cpu_head_ms = cpu_started.elapsed().as_secs_f64() * 1e3 / 3.0;
+        let gpu_head_ms = head_id.and_then(|id| {
+            let mut y = vec![0f32; lm_head.rows];
+            gpu.matvec(id, &x, &mut y).ok()?;
+            let started = std::time::Instant::now();
+            for _ in 0..5 {
+                gpu.matvec(id, &x, &mut y).ok()?;
+            }
+            Some(started.elapsed().as_secs_f64() * 1e3 / 5.0)
+        });
+        if let Some(gpu_ms) = gpu_head_ms {
+            eprintln!("calibration: cpu head {cpu_head_ms:.2}ms vs gpu head {gpu_ms:.2}ms");
+            if cpu_head_ms < gpu_ms {
+                eprintln!("CPU wins calibration; GPU disabled (TILEGGUF_GPU_FORCE=1 to override)");
+                return (None, None, None, None, None);
+            }
         }
     }
     let mut ffn_ids = None;
