@@ -1292,7 +1292,7 @@ impl Q8Input {
 }
 
 #[inline]
-fn q4_dot_q8(row: &[u8], x: &Q8Input) -> f32 {
+pub fn q4_dot_q8(row: &[u8], x: &Q8Input) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx2") {

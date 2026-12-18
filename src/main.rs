@@ -674,4 +674,14 @@ fn cmd_generate(args: &[String]) {
         (ids.len() + generated.len()) as f64 / elapsed
     );
     let _ = count;
+    if std::env::var("TILEGGUF_PROFILE").is_ok_and(|v| v == "1") {
+        use std::sync::atomic::Ordering;
+        let total = (ids.len() + generated.len()) as f64;
+        eprintln!(
+            "profile ms/token: attention {:.1}, ffn {:.1}, lm_head {:.1}",
+            engine::PROFILE_ATTN_NS.load(Ordering::Relaxed) as f64 / 1e6 / total,
+            engine::PROFILE_FFN_NS.load(Ordering::Relaxed) as f64 / 1e6 / total,
+            engine::PROFILE_HEAD_NS.load(Ordering::Relaxed) as f64 / 1e6 / total,
+        );
+    }
 }

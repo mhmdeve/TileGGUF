@@ -10,7 +10,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::converter::{self, GgtFile};
-use crate::dequant::{dequantize, f16_to_f32, f32_to_f16};
+use crate::dequant::{dequantize, f16_to_f32, f32_to_f16, quantize_q4_0};
 use crate::gguf::{self, GgufFile, TensorInfo};
 
 fn invalid(msg: String) -> io::Error {
@@ -308,6 +308,57 @@ impl Mat {
     }
 }
 
+/// Q4_0 matrix for the LM head: half the bytes of Q8_0, and the
+/// head is the single biggest matvec per token (vocab x hidden).
+struct MatQ4 {
+    rows: usize,
+    cols: usize,
+    data: Vec<u8>,
+}
+
+impl MatQ4 {
+    fn from_f32(rows: usize, cols: usize, values: &[f32]) -> MatQ4 {
+        let row_bytes = cols / 32 * 18;
+        let mut data = vec![0u8; rows * row_bytes];
+        for r in 0..rows {
+            for b in 0..cols / 32 {
+                quantize_q4_0(
+                    &values[r * cols + b * 32..r * cols + (b + 1) * 32],
+                    &mut data[r * row_bytes + b * 18..r * row_bytes + (b + 1) * 18],
+                );
+            }
+        }
+        MatQ4 { rows, cols, data }
+    }
+
+    fn matvec(&self, x: &[f32], threads: usize) -> Vec<f32> {
+        let q8x = converter::Q8Input::quantize(x);
+        let row_bytes = self.cols / 32 * 18;
+        let mut out = vec![0f32; self.rows];
+        let chunk_rows = self.rows.div_ceil(threads.max(1));
+        std::thread::scope(|scope| {
+            let mut rest: &mut [f32] = &mut out;
+            let mut start = 0usize;
+            while start < self.rows {
+                let end = (start + chunk_rows).min(self.rows);
+                let (part, tail) = rest.split_at_mut(end - start);
+                rest = tail;
+                let (data, q8x) = (&self.data, &q8x);
+                scope.spawn(move || {
+                    for (i, row) in (start..end).enumerate() {
+                        part[i] = converter::q4_dot_q8(
+                            &data[row * row_bytes..(row + 1) * row_bytes],
+                            q8x,
+                        );
+                    }
+                });
+                start = end;
+            }
+        });
+        out
+    }
+}
+
 fn q8_row_dot(
     data: &[u8],
     block_sums: &[i32],
@@ -394,6 +445,19 @@ struct Layer {
     ffn: Option<(Mat, Mat, Mat)>,
 }
 
+pub static PROFILE_ATTN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PROFILE_FFN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PROFILE_HEAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn profile_add(counter: &std::sync::atomic::AtomicU64, started: std::time::Instant) {
+    if std::env::var("TILEGGUF_PROFILE").is_ok_and(|v| v == "1") {
+        counter.fetch_add(
+            started.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
 pub struct Model {
     pub tokenizer: Tokenizer,
     hidden: usize,
@@ -404,7 +468,7 @@ pub struct Model {
     rope_base: f32,
     rms_eps: f32,
     embedding: Mat,
-    lm_head: Option<Mat>,
+    lm_head: MatQ4,
     output_norm: Vec<f32>,
     ggt: Option<(GgtFile, Vec<Vec<u8>>)>,
     threads: usize,
@@ -459,6 +523,18 @@ impl Model {
                 .ok_or_else(|| invalid(format!("unsupported type for {name}")))
         };
         // GGUF dims are [cols, rows]; matrix row r is contiguous.
+        let load_values = |name: &str| -> io::Result<(usize, usize, Vec<f32>)> {
+            let t = find(name)?;
+            if t.dims.len() != 2 {
+                return Err(invalid(format!("{name} not 2D")));
+            }
+            let cols = t.dims[0] as usize;
+            let rows = t.dims[1] as usize;
+            let raw = read_tensor_raw(gguf_path, &g, t)?;
+            let values = dequantize(t.ggml_type, &raw, rows * cols)
+                .ok_or_else(|| invalid(format!("unsupported type for {name}")))?;
+            Ok((rows, cols, values))
+        };
         let load_mat = |name: &str| -> io::Result<Mat> {
             let t = find(name)?;
             if t.dims.len() != 2 {
@@ -472,13 +548,17 @@ impl Model {
             Ok(Mat::from_f32(rows, cols, &values))
         };
 
-        let embedding = load_mat("token_embd.weight")?;
-        // Some Qwen2 models (0.5B) have a separate output.weight;
-        // others (1.5B) tie the LM head to the embedding.
+        // Embedding stays Q8 for row lookup; LM head is Q4 (half
+        // the bytes on the biggest per-token matvec). Some Qwen2
+        // models (0.5B) have a separate output.weight; others
+        // (1.5B) tie the head to the embedding.
+        let (emb_rows, emb_cols, emb_values) = load_values("token_embd.weight")?;
+        let embedding = Mat::from_f32(emb_rows, emb_cols, &emb_values);
         let lm_head = if g.tensors.iter().any(|t| t.name == "output.weight") {
-            Some(load_mat("output.weight")?)
+            let (r, c, v) = load_values("output.weight")?;
+            MatQ4::from_f32(r, c, &v)
         } else {
-            None
+            MatQ4::from_f32(emb_rows, emb_cols, &emb_values)
         };
         let output_norm = load_vec("output_norm.weight")?;
 
@@ -583,6 +663,7 @@ impl Model {
         let mut x: Vec<f32> = self.embedding.row_f32(token as usize);
 
         for (li, layer) in self.layers.iter().enumerate() {
+            let attn_started = std::time::Instant::now();
             // Attention block.
             let h = self.rms_norm(&x, &layer.attn_norm);
             let mut q = layer.wq.matvec(&h, self.threads);
@@ -634,6 +715,8 @@ impl Model {
                 x[i] += projected[i];
             }
 
+            profile_add(&PROFILE_ATTN_NS, attn_started);
+            let ffn_started = std::time::Instant::now();
             // FFN block.
             let h = self.rms_norm(&x, &layer.ffn_norm);
             let ffn_out = if let Some((ggt, raws)) = &self.ggt {
@@ -661,13 +744,14 @@ impl Model {
             for i in 0..hidden {
                 x[i] += ffn_out[i];
             }
+            profile_add(&PROFILE_FFN_NS, ffn_started);
         }
 
         let h = self.rms_norm(&x, &self.output_norm);
-        match &self.lm_head {
-            Some(head) => head.matvec(&h, self.threads),
-            None => self.embedding.matvec(&h, self.threads),
-        }
+        let head_started = std::time::Instant::now();
+        let logits = self.lm_head.matvec(&h, self.threads);
+        profile_add(&PROFILE_HEAD_NS, head_started);
+        logits
     }
 
     pub fn generate(
