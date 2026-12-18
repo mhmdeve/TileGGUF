@@ -853,7 +853,7 @@ impl Model {
 
         #[cfg(target_os = "linux")]
         let (gpu, gpu_head, gpu_ffn, gpu_attn, gpu_down_cpu) =
-            build_gpu(&lm_head, &ggt, hidden, &layers);
+            build_gpu(&lm_head, &ggt, hidden, &layers, threads);
         Ok(Model {
             tokenizer: Tokenizer::from_gguf(&g),
             hidden,
@@ -1777,6 +1777,7 @@ fn build_gpu(
     ggt: &Option<(GgtFile, Vec<Vec<u8>>)>,
     hidden: usize,
     layers: &[Layer],
+    threads: usize,
 ) -> (
     Option<std::sync::Mutex<Box<crate::gpu::GpuMatvec>>>,
     Option<usize>,
@@ -1820,12 +1821,62 @@ fn build_gpu(
     if want_ffn {
         // Unified split: GPU computes the first fraction of
         // neuron tiles, CPU the rest, in parallel.
-        let split: f32 = std::env::var("TILEGGUF_GPU_SPLIT")
+        let (file, raws) = ggt.as_ref().unwrap();
+        // Auto-tune split: time one full CPU FFN layer vs GPU
+        // matvec bandwidth (LM head), balance the two sides.
+        // TILEGGUF_GPU_SPLIT overrides; auto-tune is opt-in
+        // (TILEGGUF_SPLIT_AUTO=1, load timing is unstable),
+        // fixed 0.55 default otherwise.
+        let split: f32 = match std::env::var("TILEGGUF_GPU_SPLIT")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(0.55);
+        {
+            Some(v) => v,
+            None if !std::env::var("TILEGGUF_SPLIT_AUTO").is_ok_and(|v| v == "1") => 0.55,
+            None => {
+                let x: Vec<f32> = (0..hidden).map(|i| ((i % 13) as f32 - 6.0) / 6.0).collect();
+                let cpu_started = std::time::Instant::now();
+                for _ in 0..3 {
+                    let _ = converter::ffn_tiles_single(
+                        &raws[0],
+                        &x,
+                        hidden,
+                        file.tile_neurons,
+                        file.layers[0].tiles as usize,
+                        threads,
+                        file.version,
+                    );
+                }
+                let cpu_ms = cpu_started.elapsed().as_secs_f64() * 1e3 / 3.0;
+                // GPU bandwidth from LM head matvec timing.
+                let gpu_ms = head_id.and_then(|id| {
+                    let mut y = vec![0f32; lm_head.rows];
+                    gpu.matvec(id, &x, &mut y).ok()?;
+                    let started = std::time::Instant::now();
+                    for _ in 0..5 {
+                        gpu.matvec(id, &x, &mut y).ok()?;
+                    }
+                    Some(started.elapsed().as_secs_f64() * 1e3 / 5.0)
+                });
+                match gpu_ms {
+                    Some(head_ms) if head_ms > 0.0 => {
+                        let head_bytes = (lm_head.rows * lm_head.cols / 2) as f64;
+                        let gpu_bw = head_bytes / head_ms; // bytes/ms
+                        let ffn_bytes = (3 * intermediate * hidden / 2) as f64;
+                        // Streaming distinct weights is slower than
+                        // cache-hot head bench; derate GPU by 0.55.
+                        let gpu_ffn_ms = ffn_bytes / (gpu_bw * 0.55);
+                        let tuned = (cpu_ms / (cpu_ms + gpu_ffn_ms)) as f32;
+                        eprintln!(
+                            "split auto-tune: cpu layer {cpu_ms:.2}ms, gpu ffn est {gpu_ffn_ms:.2}ms"
+                        );
+                        tuned.clamp(0.35, 0.80)
+                    }
+                    _ => 0.55,
+                }
+            }
+        };
         eprintln!("GPU/CPU FFN split: GPU {split:.2}");
-        let (file, raws) = ggt.as_ref().unwrap();
         let row_bytes = hidden / 32 * 18;
         let mut ids = Vec::with_capacity(layer_count);
         let mut down_cpu = Vec::with_capacity(layer_count);

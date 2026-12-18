@@ -483,3 +483,10 @@ in combined mode: FFN 150.9-161.3 vs 138.5-149.4, worse.
 instead of vector set+add per block (single + pair kernels).
 Kubuntu interleaved old/new: FFN 207.1-208.9 -> 202.4-203.1
 ms/token (~-2.3%, 3/3 pairs) under heavy load drift.
+
+## 32. Split auto-tune opt-in (2026-12-18)
+
+Load-time calibration (CPU layer time vs GPU head
+bandwidth, derated) picked 0.50 then 0.64 under load —
+unstable, no win vs fixed 0.55 (FFN 219-221 vs 212).
+Auto-tune kept opt-in TILEGGUF_SPLIT_AUTO=1.
