@@ -501,3 +501,6 @@ CPU-only 3.58 -> 8.44 tok/s (FFN 195.7 -> 81.7, head
 37.2 -> 12.6). Output identical. CPU now much faster, so
 split optimum moved: 0.55 -> 0.10 (9.23-9.42 tok/s,
 FFN ~73-78). Default split now 0.10.
+
+## 7B calibration fix (2026-12-19)
+Qwen2.5-7B Q4_K_M interleaved: CPU-only FFN 391-406 ms/token (1.94-2.01 tok/s under load) vs combined GPU split 0.10 FFN 319-320 (2.49-2.50). Split 0.20/0.30 flat. Head-only calibration wrongly disabled GPU for large FFN; now auto-disable only when FFN <100MB/layer. Skip-a ppl on 53 tokens: 0=10.69, 0.03=11.05, 0.06=12.46 — do not raise skip-a.

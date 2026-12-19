@@ -1859,7 +1859,11 @@ fn build_gpu(
         });
         if let Some(gpu_ms) = gpu_head_ms {
             eprintln!("calibration: cpu head {cpu_head_ms:.2}ms vs gpu head {gpu_ms:.2}ms");
-            if cpu_head_ms < gpu_ms {
+            // Large FFN models still win from GPU share even when
+            // CPU head is faster (7B: FFN 319 vs 391-406 ms/token
+            // combined vs CPU-only, interleaved 2026-12-19).
+            let ffn_mb = (3 * intermediate * hidden / 2) as f64 / 1e6;
+            if cpu_head_ms < gpu_ms && ffn_mb < 100.0 {
                 eprintln!("CPU wins calibration; GPU disabled (TILEGGUF_GPU_FORCE=1 to override)");
                 return (None, None, None, None, None);
             }
