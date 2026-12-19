@@ -872,6 +872,68 @@ mod tests {
     }
 
     #[test]
+    fn v2_ffn_matches_brute_force() {
+        // v2 engine path (ffn_tiles_single) vs brute force over the
+        // dequantized matrices from load_layer. Catches transposed
+        // down layout mismatches that oracle keep-100% cannot.
+        let dir = std::env::temp_dir().join(format!("tilegguf-test-v2ffn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gguf_path = dir.join("tiny.gguf");
+        synthetic_gguf(&gguf_path);
+        for tile in [64usize, 128] {
+            let ggt_path = dir.join(format!("tiny-v2-{tile}.ggt"));
+            convert(&gguf_path, &ggt_path, tile, true, 2, &mut |_, _| {}).unwrap();
+            let ggt = open_ggt(&ggt_path).unwrap();
+            let layer = load_layer(&ggt, 0).unwrap();
+            let hidden = ggt.hidden;
+            let x: Vec<f32> = (0..hidden).map(|i| ((i % 17) as f32 - 8.0) / 8.0).collect();
+            let raw = {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut f = std::fs::File::open(&ggt_path).unwrap();
+                f.seek(SeekFrom::Start(ggt.layers[0].offset)).unwrap();
+                let mut raw =
+                    vec![0u8; ggt.layers[0].tiles as usize * ggt.layers[0].tile_bytes as usize];
+                f.read_exact(&mut raw).unwrap();
+                raw
+            };
+            let got = ffn_tiles_single(
+                &raw,
+                &x,
+                hidden,
+                ggt.tile_neurons,
+                ggt.layers[0].tiles as usize,
+                2,
+                2,
+            );
+            let mut want = vec![0f32; hidden];
+            for n in 0..layer.padded_intermediate {
+                let g: f32 = layer.gate[n * hidden..(n + 1) * hidden]
+                    .iter()
+                    .zip(&x)
+                    .map(|(a, b)| a * b)
+                    .sum();
+                let u: f32 = layer.up[n * hidden..(n + 1) * hidden]
+                    .iter()
+                    .zip(&x)
+                    .map(|(a, b)| a * b)
+                    .sum();
+                let a = g / (1.0 + (-g).exp()) * u;
+                for h in 0..hidden {
+                    want[h] += a * layer.down[n * hidden + h];
+                }
+            }
+            let num: f32 = got.iter().zip(&want).map(|(a, b)| (a - b) * (a - b)).sum();
+            let den: f32 = want.iter().map(|v| v * v).sum();
+            assert!(
+                den > 0.0 && (num / den).sqrt() < 0.05,
+                "tile {tile} rel err {}",
+                (num / den).sqrt()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn v3_triplets_match_v1_matrices() {
         // Regression: v3 down rows must land in the triplet slots,
         // not the v2 transposed section (engine generation caught
@@ -1052,7 +1114,7 @@ pub fn run_ffn(
     for _ in 0..tokens {
         for raw in &layer_raw {
             let out = if ggt.version >= 2 {
-                ffn_v2_parallel(raw, &x, hidden, ggt.tile_neurons, keep_tiles, threads)
+                ffn_v2_range(raw, &x, hidden, ggt.tile_neurons, 0, keep_tiles, threads)
             } else {
                 ffn_q4_parallel(raw, &x, hidden, ggt.tile_neurons, keep_tiles, threads)
             };
@@ -1470,92 +1532,109 @@ fn use_f32_kernel() -> bool {
     *F32.get_or_init(|| std::env::var("TILEGGUF_KERNEL").is_ok_and(|v| v == "f32"))
 }
 
-/// v2 FFN: gate/up int8 dots -> activations, then down as int8 dots
-/// over transposed down rows. All three matrices use the same kernel.
-fn ffn_v2_parallel(
+/// v2 FFN over a tile range: gate/up int8 dots -> activations, then
+/// down as int8 dots over transposed down rows. All three matrices
+/// use the same maddubs kernel; the v1/v3 down axpy instead unpacks
+/// nibbles to f32 (unpack_nibbles_avx2), which is compute-bound at
+/// 7B shape (hidden 3584): synthetic interleaved bench, 2 layers,
+/// 4 threads, x86-64-v3 build: v3/tile128 23.4-26.4 ms/token vs
+/// v2/tile512 13.9-14.5 ms/token for the same 218.5 MiB/token.
+/// Tile size matters: the down dot length is tile_neurons, so
+/// tile 128 barely beats v3 while 512 amortizes the reduction.
+/// Uses the persistent pool (engine calls this per layer per token;
+/// scoped spawns would cost 2 spawns x layers x threads).
+#[allow(clippy::too_many_arguments)]
+fn ffn_v2_range(
     raw: &[u8],
     x: &[f32],
     hidden: usize,
     tile_neurons: usize,
-    keep_tiles: usize,
+    tile_start: usize,
+    tile_end: usize,
     threads: usize,
 ) -> Vec<f32> {
     let row_bytes = hidden / 32 * 18;
     let section = tile_neurons * row_bytes;
     let tile_bytes = section * 3;
+    let tiles = tile_end.saturating_sub(tile_start);
+    if tiles == 0 {
+        return vec![0f32; hidden];
+    }
     let q8x = Q8Input::quantize(x);
-    let q8x = &q8x;
-    let threads = threads.max(1);
+    let threads = threads.max(1).min(tiles);
+    let chunk_tiles = tiles.div_ceil(threads);
 
-    // Phase 1: activations per kept neuron, tiles split across threads.
-    let neurons = keep_tiles * tile_neurons;
-    let mut a = vec![0f32; neurons];
+    // Phase 1: activations per neuron in range, tiles across pool.
+    let mut a = vec![0f32; tiles * tile_neurons];
     {
-        let chunk_tiles = keep_tiles.div_ceil(threads);
-        std::thread::scope(|scope| {
-            let mut rest: &mut [f32] = &mut a;
-            let mut start_tile = 0usize;
-            while start_tile < keep_tiles {
-                let end_tile = (start_tile + chunk_tiles).min(keep_tiles);
-                let (part, tail) = rest.split_at_mut((end_tile - start_tile) * tile_neurons);
-                rest = tail;
-                scope.spawn(move || {
-                    for tile in start_tile..end_tile {
-                        let base = tile * tile_bytes;
-                        for slot in 0..tile_neurons {
-                            let gate_row =
-                                &raw[base + slot * row_bytes..base + (slot + 1) * row_bytes];
-                            let up_row = &raw[base + section + slot * row_bytes
-                                ..base + section + (slot + 1) * row_bytes];
-                            let g = q4_dot_q8(gate_row, q8x);
-                            let u = q4_dot_q8(up_row, q8x);
-                            part[(tile - start_tile) * tile_neurons + slot] =
-                                g / (1.0 + (-g).exp()) * u;
-                        }
+        let a_ptr = SyncPtrF32(a.as_mut_ptr());
+        crate::pool::parallel(threads, &|worker| {
+            let start = worker * chunk_tiles;
+            let end = (start + chunk_tiles).min(tiles);
+            for t in start..end {
+                let base = (tile_start + t) * tile_bytes;
+                for slot in 0..tile_neurons {
+                    let gate_row = &raw[base + slot * row_bytes..base + (slot + 1) * row_bytes];
+                    let up_row = &raw[base + section + slot * row_bytes
+                        ..base + section + (slot + 1) * row_bytes];
+                    let g = q4_dot_q8(gate_row, &q8x);
+                    let u = q4_dot_q8(up_row, &q8x);
+                    // SAFETY: workers write disjoint tile ranges.
+                    unsafe {
+                        *a_ptr.get().add(t * tile_neurons + slot) = g / (1.0 + (-g).exp()) * u;
                     }
-                });
-                start_tile = end_tile;
+                }
             }
         });
     }
 
-    // Quantize activations per tile for down dots.
-    let q8a: Vec<Q8Input> = (0..keep_tiles)
+    // Quantize activations per tile for down dots. Tiny activations
+    // quantize to ~0 here, which replaces the v1/v3 skip-a down
+    // skip (weights are still read; the kernel is the saving).
+    let q8a: Vec<Q8Input> = (0..tiles)
         .map(|t| Q8Input::quantize(&a[t * tile_neurons..(t + 1) * tile_neurons]))
         .collect();
-    let q8a = &q8a;
     let down_row_bytes = tile_neurons / 32 * 18;
 
-    // Phase 2: tiles split across threads, each accumulating a
-    // partial output from its tiles' down rows sequentially
-    // (cache-friendly), then reduce.
-    let chunk_tiles = keep_tiles.div_ceil(threads);
-    let partials: Vec<Vec<f32>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|t| {
-                let start_tile = t * chunk_tiles;
-                let end_tile = ((t + 1) * chunk_tiles).min(keep_tiles);
-                scope.spawn(move || {
-                    let mut part = vec![0f32; hidden];
-                    for tile in start_tile..end_tile {
-                        for h in 0..hidden {
-                            let start = tile * tile_bytes + 2 * section + h * down_row_bytes;
-                            part[h] += q4_dot_q8(&raw[start..start + down_row_bytes], &q8a[tile]);
-                        }
-                    }
-                    part
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    // Phase 2: tiles across pool, each worker accumulating a partial
+    // output from its tiles' down rows, then reduce.
+    let partials: Vec<std::sync::Mutex<Vec<f32>>> = (0..threads)
+        .map(|_| std::sync::Mutex::new(vec![0f32; hidden]))
+        .collect();
+    crate::pool::parallel(threads, &|worker| {
+        let start = worker * chunk_tiles;
+        let end = (start + chunk_tiles).min(tiles);
+        if start >= end {
+            return;
+        }
+        let mut part = vec![0f32; hidden];
+        for t in start..end {
+            let base = (tile_start + t) * tile_bytes + 2 * section;
+            for h in 0..hidden {
+                let off = base + h * down_row_bytes;
+                part[h] += q4_dot_q8(&raw[off..off + down_row_bytes], &q8a[t]);
+            }
+        }
+        *partials[worker].lock().unwrap() = part;
     });
     let mut out = vec![0f32; hidden];
     for part in partials {
+        let part = part.into_inner().unwrap();
         for h in 0..hidden {
             out[h] += part[h];
         }
     }
     out
+}
+
+struct SyncPtrF32(*mut f32);
+// SAFETY: only used with disjoint per-worker index ranges, and the
+// pool barrier guarantees completion before the buffer is read.
+unsafe impl Sync for SyncPtrF32 {}
+impl SyncPtrF32 {
+    fn get(&self) -> *mut f32 {
+        self.0
+    }
 }
 
 /// Compute one tile range of a v1 FFN layer into a partial output.
@@ -1921,6 +2000,9 @@ pub fn ffn_tiles_range(
     let tiles = tile_end.saturating_sub(tile_start);
     if tiles == 0 {
         return vec![0f32; hidden];
+    }
+    if version == 2 {
+        return ffn_v2_range(raw, x, hidden, tile_neurons, tile_start, tile_end, threads);
     }
     let threads = threads.max(1).min(tiles);
     let chunk = tiles.div_ceil(threads);

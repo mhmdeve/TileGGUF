@@ -1967,7 +1967,29 @@ fn build_gpu(
             // Down: transpose [intermediate][hidden] neuron rows
             // into [hidden][intermediate] and requantize Q4.
             let mut down_t = vec![0f32; hidden * gpu_neurons];
+            if file.version == 2 {
+                // v2 down section is already transposed per tile:
+                // [hidden][tile_neurons] Q4 rows. Dequantize each
+                // row into the matching down_t slice.
+                let section = file.tile_neurons * row_bytes;
+                let down_row_bytes = file.tile_neurons / 32 * 18;
+                for h in 0..hidden {
+                    for tile in 0..gpu_tiles {
+                        let start = tile * file.layers[li].tile_bytes as usize
+                            + 2 * section
+                            + h * down_row_bytes;
+                        let row =
+                            dequantize(2, &raw[start..start + down_row_bytes], file.tile_neurons)
+                                .unwrap_or_default();
+                        let dst = h * gpu_neurons + tile * file.tile_neurons;
+                        down_t[dst..dst + file.tile_neurons].copy_from_slice(&row);
+                    }
+                }
+            }
             for neuron in 0..gpu_neurons {
+                if file.version == 2 {
+                    break;
+                }
                 let tile = neuron / file.tile_neurons;
                 let slot = neuron % file.tile_neurons;
                 let start = if file.version == 3 {
