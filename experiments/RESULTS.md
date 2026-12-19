@@ -512,3 +512,4 @@ v3 FFN 490.6/471.9 vs v2-t512 464.6/452.8 ms/token (wins both pairs, ~4-5%); com
 - RTB sim (rtb-sim, Coder 1.5B, layers 0/7/14/21/27, 16 embedding inputs): base2+residual2 tile selection at 3.0bpw fetched rel.err ~0.51 vs static 3-bit ~0.44; RTB needs 3.4bpw to match. KILLED - naive 2-bit base too damaged, same physics as Q1/Q2 base failure.
 - Static all-3bit quality gate (proactive sim): +22% ppl for -22% FFN bytes; up-only 3bit +5.3% ppl / -14.8% FFN bytes. All-3bit not built.
 - Prompt-lookup speculative now default-on (greedy, TILEGGUF_SPEC=0 disables), propose 7, CPU tile-reuse batch FFN (ffn_tiles_batch, skip-a matched so output identical). 7B interleaved: spec 2.34/2.27 vs base 2.19 tok/s (proposed 7 accepted 4, repeat-heavy prompt); VM Coder identical output +13%.
+- Split sweep 7B v2 (2026-12-19): 0.05 FFN 298.9/334.9, 0.10 FFN 324.3/326.0 interleaved; default split 0.10 -> 0.05.
