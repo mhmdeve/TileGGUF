@@ -40,6 +40,7 @@ fn main() {
         "bench" => cmd_bench(rest),
         "convert" => cmd_convert(rest),
         "oracle" => cmd_oracle(rest),
+        "rtb-sim" => cmd_rtb_sim(rest),
         "run" => cmd_run(rest),
         "generate" => cmd_generate(rest),
         "gpu-bench" => cmd_gpu_bench(rest),
@@ -795,4 +796,23 @@ fn cmd_gpu_bench(_args: &[String]) {
     }
     #[cfg(not(target_os = "linux"))]
     println!("gpu-bench is Linux-only for now");
+}
+
+fn cmd_rtb_sim(args: &[String]) {
+    let (Some(ggt_path), Some(gguf_path)) = (args.first(), args.get(1)) else {
+        eprintln!("usage: tilegguf rtb-sim <model.ggt> <model.gguf> [--inputs 16]");
+        std::process::exit(2);
+    };
+    let ggt = converter::open_ggt(Path::new(ggt_path)).expect("open ggt");
+    let inputs_n = flag(args, "--inputs", 16.0) as usize;
+    for layer in [0u32, 7, 14, 21, 27] {
+        if layer as usize >= ggt.layers.len() { continue; }
+        let inputs = converter::embedding_inputs(Path::new(gguf_path), layer, inputs_n, ggt.hidden)
+            .expect("embedding inputs");
+        let rows = converter::rtb_sim(&ggt, layer, &inputs).expect("rtb sim");
+        println!("layer {layer}: fetched_bpw  rtb_rel_err  static3_rel_err(at 3.0bpw)");
+        for (bpw, rtb, s3) in rows {
+            println!("  {bpw:.2}        {rtb:.4}       {s3:.4}");
+        }
+    }
 }

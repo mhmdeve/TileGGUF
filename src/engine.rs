@@ -1296,18 +1296,21 @@ impl Model {
                 .map(|x| self.rms_norm(x, &layer.ffn_norm))
                 .collect();
             let outs = self.gpu_ffn_batch(li, &hs).unwrap_or_else(|| {
+                if let Some((ggt, raws)) = &self.ggt {
+                    return converter::ffn_tiles_batch(
+                        &raws[li],
+                        &hs,
+                        hidden,
+                        ggt.tile_neurons,
+                        ggt.layers[li].tiles as usize,
+                        self.threads,
+                        ggt.version,
+                    );
+                }
                 hs.iter()
                     .map(|h| {
-                        if let Some((ggt, raws)) = &self.ggt {
-                            converter::ffn_tiles_single(
-                                &raws[li],
-                                h,
-                                hidden,
-                                ggt.tile_neurons,
-                                ggt.layers[li].tiles as usize,
-                                self.threads,
-                                ggt.version,
-                            )
+                        if false {
+                            unreachable!()
                         } else {
                             let (gate, up, down) = layer.ffn.as_ref().unwrap();
                             let g = gate.matvec(h, self.threads);
@@ -1473,7 +1476,7 @@ impl Model {
         }
         let mut generated = Vec::new();
         let mut pos = prompt_ids.len();
-        let spec = temperature == 0.0 && std::env::var("TILEGGUF_SPEC").is_ok_and(|v| v == "1");
+        let spec = temperature == 0.0 && !std::env::var("TILEGGUF_SPEC").is_ok_and(|v| v == "0");
         let (mut spec_proposed, mut spec_accepted) = (0usize, 0usize);
         while generated.len() < max_tokens {
             let next = if temperature > 0.0 {
@@ -1498,7 +1501,7 @@ impl Model {
             let proposal = if spec {
                 let mut history: Vec<u32> = prompt_ids.to_vec();
                 history.extend_from_slice(&generated);
-                prompt_lookup(&history, 4)
+                prompt_lookup(&history, 7)
             } else {
                 Vec::new()
             };
@@ -1752,7 +1755,7 @@ mod tests {
     #[test]
     fn prompt_lookup_proposes_continuation() {
         let history = vec![1, 2, 3, 4, 5, 6, 1, 2, 3];
-        assert_eq!(prompt_lookup(&history, 4), vec![4, 5, 6, 1]);
+        assert_eq!(prompt_lookup(&history, 7), vec![4, 5, 6, 1, 2, 3]);
         assert!(prompt_lookup(&[9, 9, 9], 4).is_empty());
         assert!(prompt_lookup(&[1, 2, 3, 4], 4).is_empty());
     }

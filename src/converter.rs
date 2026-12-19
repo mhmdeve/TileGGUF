@@ -1866,7 +1866,7 @@ fn ffn_q4_chunk_batch(
                 let g = q4_dot_q8(gate_row, &q8xs[b]);
                 let u = q4_dot_q8(up_row, &q8xs[b]);
                 let a = g / (1.0 + (-g).exp()) * u;
-                if a != 0.0 {
+                if a.abs() >= skip_a_threshold() {
                     q4_axpy(down_row, a, &mut outs[b]);
                 }
             }
@@ -1985,6 +1985,45 @@ pub fn ffn_tiles_single(
     ffn_tiles_range(raw, x, hidden, tile_neurons, 0, tiles, threads, version)
 }
 
+
+/// Batched FFN over one layer's tiles: tile bytes are read once and
+/// applied to every position (speculative verification). This is the
+/// CPU tile-reuse path; per-position calls would re-read all tiles.
+pub fn ffn_tiles_batch(
+    raw: &[u8],
+    xs: &[Vec<f32>],
+    hidden: usize,
+    tile_neurons: usize,
+    tiles: usize,
+    threads: usize,
+    version: u32,
+) -> Vec<Vec<f32>> {
+    if xs.len() == 1 || version == 2 {
+        return xs.iter().map(|x| ffn_tiles_single(raw, x, hidden, tile_neurons, tiles, threads, version)).collect();
+    }
+    let threads = threads.max(1).min(tiles.max(1));
+    let chunk = tiles.div_ceil(threads);
+    let partials: Vec<std::sync::Mutex<Vec<Vec<f32>>>> = (0..threads)
+        .map(|_| std::sync::Mutex::new(vec![vec![0f32; hidden]; xs.len()]))
+        .collect();
+    crate::pool::parallel(threads, &|t| {
+        let start = t * chunk;
+        let end = ((t + 1) * chunk).min(tiles);
+        if start < end {
+            *partials[t].lock().unwrap() =
+                ffn_q4_chunk_batch(raw, xs, hidden, tile_neurons, start, end, version);
+        }
+    });
+    let mut out = vec![vec![0f32; hidden]; xs.len()];
+    for p in partials {
+        let p = p.into_inner().unwrap();
+        for (b, part) in p.iter().enumerate() {
+            for h in 0..hidden { out[b][h] += part[h]; }
+        }
+    }
+    out
+}
+
 /// FFN over a tile sub-range (CPU share of the unified split).
 #[allow(clippy::too_many_arguments)]
 pub fn ffn_tiles_range(
@@ -2028,4 +2067,149 @@ pub fn ffn_tiles_range(
         }
     }
     out
+}
+
+// ---- Residual-Tile Byte-Budget kill experiment (simulation only) ----
+// Base 2-bit + residual 2-bit slices, 128-col input tiles, per-token
+// selection by residual_norm * ||x_tile||. Compared at equal fetched
+// bpw against static 3-bit quantization of the same matrices.
+fn quant_sim(matrix: &[f32], row_len: usize, bits: u32) -> Vec<f32> {
+    let levels = (1i32 << bits) as f32;
+    let mut out = vec![0f32; matrix.len()];
+    for (src, dst) in matrix.chunks_exact(row_len).zip(out.chunks_exact_mut(row_len)) {
+        for (s, d) in src.chunks(32).zip(dst.chunks_mut(32)) {
+            let max = s.iter().fold(0f32, |m, v| m.max(v.abs()));
+            if max == 0.0 { continue; }
+            let scale = max / (levels / 2.0 - 0.5);
+            for (v, o) in s.iter().zip(d.iter_mut()) {
+                let q = (v / scale).round().clamp(-levels / 2.0, levels / 2.0 - 1.0);
+                *o = q * scale;
+            }
+        }
+    }
+    out
+}
+
+pub fn rtb_sim(ggt: &GgtFile, layer: u32, inputs: &[Vec<f32>]) -> io::Result<Vec<(f64, f64, f64)>> {
+    let ffn = load_layer(ggt, layer)?;
+    let hidden = ggt.hidden;
+    let padded = ffn.padded_intermediate;
+    let tile = 128usize;
+    // base+residual for gate/up/down; static3 for comparison
+    let split = |m: &[f32]| {
+        let base = quant_sim(m, hidden, 2);
+        let resid_src: Vec<f32> = m.iter().zip(&base).map(|(a, b)| a - b).collect();
+        let resid = quant_sim(&resid_src, hidden, 2);
+        (base, resid)
+    };
+    let (gate_b, gate_r) = split(&ffn.gate);
+    let (up_b, up_r) = split(&ffn.up);
+    let (down_b, down_r) = split(&ffn.down);
+    let gate3 = quant_sim(&ffn.gate, hidden, 3);
+    let up3 = quant_sim(&ffn.up, hidden, 3);
+    let down3 = quant_sim(&ffn.down, hidden, 3);
+    // residual tile norms: gate/up tiles over input cols; down tiles over neuron blocks
+    let in_tiles = hidden / tile;
+    let down_tiles = padded / tile;
+    let tile_norm = |r: &[f32], rows: usize, t: usize| -> f32 {
+        let mut s = 0f64;
+        for i in 0..rows {
+            for c in t * tile..(t + 1) * tile {
+                let v = r[i * hidden + c] as f64;
+                s += v * v;
+            }
+        }
+        s.sqrt() as f32
+    };
+    let gu_norms: Vec<f32> = (0..in_tiles)
+        .map(|t| tile_norm(&gate_r, padded, t) + tile_norm(&up_r, padded, t))
+        .collect();
+    let down_norms: Vec<f32> = (0..down_tiles)
+        .map(|t| {
+            let mut s = 0f64;
+            for i in t * tile..(t + 1) * tile {
+                for h in 0..hidden {
+                    let v = down_r[i * hidden + h] as f64;
+                    s += v * v;
+                }
+            }
+            s.sqrt() as f32
+        })
+        .collect();
+
+    let fracs = [0.0f64, 0.15, 0.3, 0.5, 0.7, 1.0];
+    let mut rtb_err = vec![0f64; fracs.len()];
+    let mut static3_err = 0f64;
+    let silu = |g: f32| g / (1.0 + (-g).exp());
+
+    for x in inputs {
+        // exact
+        let mut a_exact = vec![0f32; padded];
+        for i in 0..padded {
+            let g: f32 = ffn.gate[i*hidden..(i+1)*hidden].iter().zip(x).map(|(w,v)| w*v).sum();
+            let u: f32 = ffn.up[i*hidden..(i+1)*hidden].iter().zip(x).map(|(w,v)| w*v).sum();
+            a_exact[i] = silu(g) * u;
+        }
+        let dense = apply_down(&ffn, &a_exact, hidden, None);
+        // static 3-bit
+        {
+            let mut a = vec![0f32; padded];
+            for i in 0..padded {
+                let g: f32 = gate3[i*hidden..(i+1)*hidden].iter().zip(x).map(|(w,v)| w*v).sum();
+                let u: f32 = up3[i*hidden..(i+1)*hidden].iter().zip(x).map(|(w,v)| w*v).sum();
+                a[i] = silu(g) * u;
+            }
+            let mut out = vec![0f32; hidden];
+            for i in 0..padded { for h in 0..hidden { out[h] += a[i] * down3[i*hidden+h]; } }
+            static3_err += rel_error(&dense, &out);
+        }
+        // RTB scores
+        let x_norms: Vec<f32> = (0..in_tiles).map(|t| {
+            x[t*tile..(t+1)*tile].iter().map(|v| v*v).sum::<f32>().sqrt()
+        }).collect();
+        let mut gu_order: Vec<usize> = (0..in_tiles).collect();
+        gu_order.sort_by(|&a, &b| (gu_norms[b]*x_norms[b]).partial_cmp(&(gu_norms[a]*x_norms[a])).unwrap());
+        // base gate/up partials per tile
+        let mut g_base = vec![0f32; padded];
+        let mut u_base = vec![0f32; padded];
+        for i in 0..padded {
+            g_base[i] = gate_b[i*hidden..(i+1)*hidden].iter().zip(x).map(|(w,v)| w*v).sum();
+            u_base[i] = up_b[i*hidden..(i+1)*hidden].iter().zip(x).map(|(w,v)| w*v).sum();
+        }
+        for (fi, &frac) in fracs.iter().enumerate() {
+            let keep_gu = (in_tiles as f64 * frac).round() as usize;
+            let mut g = g_base.clone();
+            let mut u = u_base.clone();
+            for &t in gu_order.iter().take(keep_gu) {
+                for i in 0..padded {
+                    for c in t*tile..(t+1)*tile {
+                        g[i] += gate_r[i*hidden+c] * x[c];
+                        u[i] += up_r[i*hidden+c] * x[c];
+                    }
+                }
+            }
+            let a: Vec<f32> = (0..padded).map(|i| silu(g[i]) * u[i]).collect();
+            // down: base + selected residual neuron-blocks
+            let a_norms: Vec<f32> = (0..down_tiles).map(|t| {
+                a[t*tile..(t+1)*tile].iter().map(|v| v*v).sum::<f32>().sqrt()
+            }).collect();
+            let mut d_order: Vec<usize> = (0..down_tiles).collect();
+            d_order.sort_by(|&p, &q| (down_norms[q]*a_norms[q]).partial_cmp(&(down_norms[p]*a_norms[p])).unwrap());
+            let keep_d = (down_tiles as f64 * frac).round() as usize;
+            let mut sel = vec![false; down_tiles];
+            for &t in d_order.iter().take(keep_d) { sel[t] = true; }
+            let mut out = vec![0f32; hidden];
+            for i in 0..padded {
+                for h in 0..hidden {
+                    let w = down_b[i*hidden+h] + if sel[i/tile] { down_r[i*hidden+h] } else { 0.0 };
+                    out[h] += a[i] * w;
+                }
+            }
+            rtb_err[fi] += rel_error(&dense, &out);
+        }
+    }
+    let n = inputs.len() as f64;
+    Ok(fracs.iter().enumerate().map(|(i, &f)| {
+        (2.0 + 2.0 * f, rtb_err[i] / n, static3_err / n)
+    }).collect())
 }
