@@ -513,3 +513,8 @@ v3 FFN 490.6/471.9 vs v2-t512 464.6/452.8 ms/token (wins both pairs, ~4-5%); com
 - Static all-3bit quality gate (proactive sim): +22% ppl for -22% FFN bytes; up-only 3bit +5.3% ppl / -14.8% FFN bytes. All-3bit not built.
 - Prompt-lookup speculative now default-on (greedy, TILEGGUF_SPEC=0 disables), propose 7, CPU tile-reuse batch FFN (ffn_tiles_batch, skip-a matched so output identical). 7B interleaved: spec 2.34/2.27 vs base 2.19 tok/s (proposed 7 accepted 4, repeat-heavy prompt); VM Coder identical output +13%.
 - Split sweep 7B v2 (2026-12-19): 0.05 FFN 298.9/334.9, 0.10 FFN 324.3/326.0 interleaved; default split 0.10 -> 0.05.
+
+## Q3_K direct tiles v4 (2026-12-20)
+- Qwen2.5-7B Q3_K_M gate/up raw Q3_K in tiles, down transposed Q4 (v2 layout), tile512. Coherent generation verified.
+- Kernel: scalar FFN ~2000ms/token -> int8 maddubs pair kernel (gate+up share input loads; micro-bench 22.7ms/2 matrices vs q4 41.7ms single-thread, load-affected) + transposed down dot (axpy down was ~50ms/layer).
+- Interleaved A/B under load 5-6: v4 FFN 625/613ms, 1.29/1.32 tok/s vs v2 Q4_K_M FFN 514ms, 1.52 tok/s. Q3_K unpack compute outweighs -16% FFN bytes on i5-8350U; v4 wins on size (2.6G tiles vs 3.0G), not speed here. GPU split disabled for v4 (extraction assumes Q4).

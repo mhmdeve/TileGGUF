@@ -143,7 +143,9 @@ pub fn convert(
         return Err(invalid("v4 Q3_K tiles need hidden multiple of 256".into()));
     }
     let tile_bytes = if version == 4 {
-        tile_neurons * (2 * q3_row_bytes + row_bytes)
+        // gate/up Q3_K slots + transposed Q4 down section
+        // [hidden][tile_neurons], same down layout as v2.
+        tile_neurons * 2 * q3_row_bytes + hidden * (tile_neurons / 32 * 18)
     } else {
         tile_neurons * row_bytes * 3
     };
@@ -240,7 +242,7 @@ pub fn convert(
                 if gate_t.ggml_type != 11 || up_t.ggml_type != 11 {
                     return Err(invalid("v4 needs Q3_K gate/up source tensors".into()));
                 }
-                let slot_bytes = 2 * q3_row_bytes + row_bytes;
+                let slot_bytes = 2 * q3_row_bytes;
                 let dst = tile_base + slot * slot_bytes;
                 blob[dst..dst+q3_row_bytes].copy_from_slice(&gate_raw[neuron*q3_row_bytes..(neuron+1)*q3_row_bytes]);
                 blob[dst+q3_row_bytes..dst+2*q3_row_bytes].copy_from_slice(&up_raw[neuron*q3_row_bytes..(neuron+1)*q3_row_bytes]);
@@ -264,8 +266,8 @@ pub fn convert(
                 );
             }
         }
-        if version == 2 {
-            // v2 down section transposed: per tile, hidden rows each
+        if version == 2 || version == 4 {
+            // v2/v4 down section transposed: per tile, hidden rows each
             // holding tile_neurons values, so runtime down is also an
             // int8 dot product (out[h] = dot(a_tile, down_row)) instead
             // of f32 axpy scatter.
@@ -281,8 +283,12 @@ pub fn convert(
                             0.0
                         };
                     }
-                    let start =
-                        tile * tile_bytes + 2 * tile_neurons * row_bytes + h * down_row_bytes;
+                    let down_base = if version == 4 {
+                        tile_neurons * 2 * q3_row_bytes
+                    } else {
+                        2 * tile_neurons * row_bytes
+                    };
+                    let start = tile * tile_bytes + down_base + h * down_row_bytes;
                     requant_row(
                         &down_values,
                         &mut blob[start..start + down_row_bytes],
@@ -979,6 +985,90 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn q3k_q8_dot_matches_scalar() {
+        // Deterministic pseudo-random Q3_K row (4 blocks) + input.
+        let mut row = vec![0u8; 4 * 110];
+        let mut state = 0x12345678u32;
+        for byte in row.iter_mut() {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *byte = (state >> 24) as u8;
+        }
+        for b in 0..4 {
+            // d = 0.01 in f16-ish range: use 1.0 scaled down via bits
+            row[b * 110 + 108] = 0x00;
+            row[b * 110 + 109] = 0x2c; // f16 ~0.0009765625*16=0.015625
+        }
+        let x: Vec<f32> = (0..1024)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0)
+            .collect();
+        let exact = q3k_dot(&row, &x);
+        let fast = q3k_dot_q8(&row, &Q8Input::quantize(&x));
+        let rel = (exact - fast).abs() / exact.abs().max(1e-6);
+        assert!(rel < 0.02, "exact {exact} fast {fast} rel {rel}");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_q3k_vs_q4_dot() {
+        let hidden = 3584usize;
+        let rows = 18944usize;
+        let mut q3 = vec![0u8; rows * (hidden / 256 * 110)];
+        let mut q4 = vec![0u8; rows * (hidden / 32 * 18)];
+        let mut state = 0x87654321u32;
+        for byte in q3.iter_mut().chain(q4.iter_mut()) {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *byte = (state >> 24) as u8;
+        }
+        let x: Vec<f32> = (0..hidden).map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0).collect();
+        let xq = Q8Input::quantize(&x);
+        for (name, f) in [
+            ("q3k", &q3k_dot_q8 as &dyn Fn(&[u8], &Q8Input) -> f32),
+            ("q4", &q4_dot_q8 as &dyn Fn(&[u8], &Q8Input) -> f32),
+        ] {
+            let row_bytes = if name == "q3k" { hidden / 256 * 110 } else { hidden / 32 * 18 };
+            let started = std::time::Instant::now();
+            let mut acc = 0f32;
+            for r in 0..rows {
+                acc += f(&if name == "q3k" { &q3 } else { &q4 }[r * row_bytes..(r + 1) * row_bytes], &xq);
+            }
+            eprintln!("{name}: {:.2} ms/layer-matrix acc={acc}", started.elapsed().as_secs_f64() * 1e3);
+        }
+        let row_bytes = hidden / 256 * 110;
+        let started = std::time::Instant::now();
+        let mut acc = 0f32;
+        for r in (0..rows).step_by(2) {
+            let (g, u) = q3k_dot_q8_pair(
+                &q3[r * row_bytes..(r + 1) * row_bytes],
+                &q3[(r + 1) * row_bytes..(r + 2) * row_bytes],
+                &xq,
+            );
+            acc += g + u;
+        }
+        eprintln!("q3k-pair: {:.2} ms/2-layer-matrices acc={acc}", started.elapsed().as_secs_f64() * 1e3);
+        // Full v4 FFN layer, synthetic raw tiles.
+        let tile_neurons = 128usize;
+        let tiles = rows.div_ceil(tile_neurons);
+        let tile_bytes = tile_neurons * 2 * (hidden / 256 * 110) + hidden * (tile_neurons / 32 * 18);
+        let mut raw = vec![0u8; tiles * tile_bytes];
+        for byte in raw.iter_mut() {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *byte = (state >> 24) as u8;
+        }
+        for threads in [1usize, 8] {
+            let started = std::time::Instant::now();
+            let mut acc = 0f32;
+            for _ in 0..3 {
+                let out = ffn_tiles_range(&raw, &x, hidden, tile_neurons, 0, tiles, threads, 4);
+                acc += out[0];
+            }
+            eprintln!(
+                "v4-ffn threads={threads}: {:.2} ms/layer acc={acc}",
+                started.elapsed().as_secs_f64() * 1e3 / 3.0
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1400,6 +1490,7 @@ pub struct Q8Input {
     values: Vec<i8>,
     scales: Vec<f32>,
     sums: Vec<i32>,
+    sums16: Vec<i32>,
 }
 
 impl Q8Input {
@@ -1408,6 +1499,7 @@ impl Q8Input {
         let mut values = vec![0i8; x.len()];
         let mut scales = vec![0f32; blocks];
         let mut sums = vec![0i32; blocks];
+        let mut sums16 = vec![0i32; x.len() / 16];
         for b in 0..blocks {
             let chunk = &x[b * 32..b * 32 + 32];
             let max_abs = chunk.iter().fold(0f32, |m, v| m.max(v.abs()));
@@ -1418,6 +1510,7 @@ impl Q8Input {
                 let q = (chunk[i] / scale).round().clamp(-127.0, 127.0) as i8;
                 values[b * 32 + i] = q;
                 sum += q as i32;
+                sums16[b * 2 + i / 16] += q as i32;
             }
             sums[b] = sum;
         }
@@ -1425,6 +1518,7 @@ impl Q8Input {
             values,
             scales,
             sums,
+            sums16,
         }
     }
 }
@@ -2138,37 +2232,246 @@ fn q3k_dot(row: &[u8], x: &[f32]) -> f32 {
     total
 }
 
-/// v4: gate/up raw Q3_K rows, down Q4_0 rows, interleaved per neuron.
-fn ffn_v4_range(raw: &[u8], x: &[f32], hidden: usize, tile_neurons: usize, tile_start: usize, tile_end: usize, threads: usize) -> Vec<f32> {
-    let q3 = hidden / 256 * 110;
-    let q4 = hidden / 32 * 18;
-    let slot_bytes = 2 * q3 + q4;
-    let tile_bytes = tile_neurons * slot_bytes;
-    let tiles = tile_end - tile_start;
-    let threads = threads.max(1).min(tiles.max(1));
-    let chunk = tiles.div_ceil(threads);
-    let partials: Vec<std::sync::Mutex<Vec<f32>>> = (0..threads)
-        .map(|_| std::sync::Mutex::new(vec![0f32; hidden])).collect();
-    crate::pool::parallel(threads, &|t| {
-        let start = tile_start + t * chunk;
-        let end = (tile_start + (t + 1) * chunk).min(tile_end);
-        let mut out = vec![0f32; hidden];
-        for tile in start..end {
-            for slot in 0..tile_neurons {
-                let base = tile * tile_bytes + slot * slot_bytes;
-                let g = q3k_dot(&raw[base..base+q3], x);
-                let u = q3k_dot(&raw[base+q3..base+2*q3], x);
-                let a = g / (1.0 + (-g).exp()) * u;
-                if a.abs() >= skip_a_threshold() {
-                    q4_axpy(&raw[base+2*q3..base+2*q3+q4], a, &mut out);
-                }
+fn q3k_scales(block: &[u8]) -> [i8; 16] {
+    let mut aux = [0u32; 4];
+    for i in 0..3 {
+        aux[i] = u32::from_le_bytes(block[96 + i * 4..100 + i * 4].try_into().unwrap());
+    }
+    let tmp = aux[2];
+    let (km1, km2) = (0x03030303u32, 0x0f0f0f0fu32);
+    aux[2] = ((aux[0] >> 4) & km2) | (((tmp >> 4) & km1) << 4);
+    aux[3] = ((aux[1] >> 4) & km2) | (((tmp >> 6) & km1) << 4);
+    aux[0] = (aux[0] & km2) | (((tmp >> 0) & km1) << 4);
+    aux[1] = (aux[1] & km2) | (((tmp >> 2) & km1) << 4);
+    let mut scales = [0i8; 16];
+    for i in 0..4 {
+        for j in 0..4 {
+            scales[i * 4 + j] = (aux[i] >> (j * 8)) as u8 as i8;
+        }
+    }
+    scales
+}
+
+/// Q3_K dot against int8-quantized input. Weight value is
+/// q2 - 4 + 4*hmask_bit, so the unsigned byte w = q2 + 4*hmask_bit
+/// (0..=7) goes through maddubs and -4*sum(xq) is corrected scalar,
+/// same trick as the Q4 kernel's -8 correction.
+fn q3k_dot_q8_pair(gate: &[u8], up: &[u8], x: &Q8Input) -> (f32, f32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            return unsafe { q3k_dot_q8_pair_avx2(gate, up, x) };
+        }
+    }
+    (q3k_dot_q8_scalar(gate, x), q3k_dot_q8_scalar(up, x))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn q3k_dot_q8_pair_avx2(gate: &[u8], up: &[u8], x: &Q8Input) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let mask3 = _mm256_set1_epi8(3);
+    let four = _mm256_set1_epi8(4);
+    let ones16 = _mm256_set1_epi16(1);
+    let mut acc = [_mm256_setzero_ps(), _mm256_setzero_ps()];
+    let mut corr = [0f32, 0f32];
+    for (b, (gblock, ublock)) in gate
+        .chunks_exact(110)
+        .zip(up.chunks_exact(110))
+        .enumerate()
+    {
+        let blocks = [gblock, ublock];
+        let ds = [
+            crate::dequant::f16_to_f32(u16::from_le_bytes([gblock[108], gblock[109]])),
+            crate::dequant::f16_to_f32(u16::from_le_bytes([ublock[108], ublock[109]])),
+        ];
+        let scales = [q3k_scales(gblock), q3k_scales(ublock)];
+        let hms = [
+            _mm256_loadu_si256(gblock.as_ptr() as *const __m256i),
+            _mm256_loadu_si256(ublock.as_ptr() as *const __m256i),
+        ];
+        for p in 0..8 {
+            let (n, j) = (p / 4, p % 4);
+            let m = _mm256_set1_epi8(1i8 << (n * 4 + j));
+            let xoff = b * 256 + n * 128 + j * 32;
+            let xq = _mm256_loadu_si256(x.values.as_ptr().add(xoff) as *const __m256i);
+            let xs = x.scales[xoff / 32];
+            for r in 0..2 {
+                let qs = _mm256_loadu_si256(blocks[r].as_ptr().add(32 + n * 32) as *const __m256i);
+                let shifted = match j {
+                    0 => qs,
+                    1 => _mm256_srli_epi16(qs, 2),
+                    2 => _mm256_srli_epi16(qs, 4),
+                    _ => _mm256_srli_epi16(qs, 6),
+                };
+                let q2 = _mm256_and_si256(shifted, mask3);
+                let h4 = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hms[r], m), m), four);
+                let w = _mm256_add_epi8(q2, h4);
+                let pairs = _mm256_maddubs_epi16(w, xq);
+                let quads = _mm256_madd_epi16(pairs, ones16);
+                let dl0 = ds[r] * (scales[r][p * 2] as f32 - 32.0) * xs;
+                let dl1 = ds[r] * (scales[r][p * 2 + 1] as f32 - 32.0) * xs;
+                let scale_vec = _mm256_insertf128_ps(
+                    _mm256_castps128_ps256(_mm_set1_ps(dl0)),
+                    _mm_set1_ps(dl1),
+                    1,
+                );
+                acc[r] = _mm256_fmadd_ps(scale_vec, _mm256_cvtepi32_ps(quads), acc[r]);
+                corr[r] += 4.0
+                    * (dl0 * x.sums16[xoff / 16] as f32
+                        + dl1 * x.sums16[xoff / 16 + 1] as f32);
             }
         }
-        *partials[t].lock().unwrap() = out;
+    }
+    let reduce = |a: __m256| -> f32 {
+        let sum = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
+        let sums = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+        _mm_cvtss_f32(_mm_add_ss(sums, _mm_shuffle_ps(sums, sums, 1)))
+    };
+    (reduce(acc[0]) - corr[0], reduce(acc[1]) - corr[1])
+}
+
+fn q3k_dot_q8(row: &[u8], x: &Q8Input) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            return unsafe { q3k_dot_q8_avx2(row, x) };
+        }
+    }
+    q3k_dot_q8_scalar(row, x)
+}
+
+fn q3k_dot_q8_scalar(row: &[u8], x: &Q8Input) -> f32 {
+    let mut total = 0f32;
+    for (b, block) in row.chunks_exact(110).enumerate() {
+        let hm = &block[0..32];
+        let qs = &block[32..96];
+        let d = crate::dequant::f16_to_f32(u16::from_le_bytes([block[108], block[109]]));
+        let scales = q3k_scales(block);
+        for s in 0..16 {
+            let (n, j, half) = (s / 8, (s % 8) / 2, s % 2);
+            let shift = 2 * j;
+            let m = 1u8 << (n * 4 + j);
+            let xoff = b * 256 + n * 128 + j * 32 + half * 16;
+            let mut sum = 0i32;
+            for l in 0..16 {
+                let w = ((qs[n * 32 + half * 16 + l] >> shift) & 3) as i32
+                    + if hm[half * 16 + l] & m != 0 { 4 } else { 0 };
+                sum += w * x.values[xoff + l] as i32;
+            }
+            let dl = d * (scales[s] as f32 - 32.0);
+            total += dl * x.scales[xoff / 32] * (sum - 4 * x.sums16[xoff / 16]) as f32;
+        }
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn q3k_dot_q8_avx2(row: &[u8], x: &Q8Input) -> f32 {
+    use std::arch::x86_64::*;
+    // Two 16-weight sub-blocks at a time: qs/hmask/x are all
+    // contiguous 32-byte spans, low 128 bits = first sub-block,
+    // high 128 = second. Per-half scales go in the f32 lane
+    // vector; one horizontal reduction per row at the end.
+    let mask3 = _mm256_set1_epi8(3);
+    let four = _mm256_set1_epi8(4);
+    let ones16 = _mm256_set1_epi16(1);
+    let mut acc = _mm256_setzero_ps();
+    let mut corr = 0f32;
+    for (b, block) in row.chunks_exact(110).enumerate() {
+        let d = crate::dequant::f16_to_f32(u16::from_le_bytes([block[108], block[109]]));
+        let scales = q3k_scales(block);
+        let hm = _mm256_loadu_si256(block.as_ptr() as *const __m256i);
+        for p in 0..8 {
+            let (n, j) = (p / 4, p % 4);
+            let m = _mm256_set1_epi8(1i8 << (n * 4 + j));
+            let qs = _mm256_loadu_si256(block.as_ptr().add(32 + n * 32) as *const __m256i);
+            let shifted = match j {
+                0 => qs,
+                1 => _mm256_srli_epi16(qs, 2),
+                2 => _mm256_srli_epi16(qs, 4),
+                _ => _mm256_srli_epi16(qs, 6),
+            };
+            let q2 = _mm256_and_si256(shifted, mask3);
+            let h4 = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hm, m), m), four);
+            let w = _mm256_add_epi8(q2, h4);
+            let xoff = b * 256 + n * 128 + j * 32;
+            let xq = _mm256_loadu_si256(x.values.as_ptr().add(xoff) as *const __m256i);
+            let pairs = _mm256_maddubs_epi16(w, xq);
+            let quads = _mm256_madd_epi16(pairs, ones16);
+            let xs = x.scales[xoff / 32];
+            let dl0 = d * (scales[p * 2] as f32 - 32.0) * xs;
+            let dl1 = d * (scales[p * 2 + 1] as f32 - 32.0) * xs;
+            let scale_vec = _mm256_insertf128_ps(
+                _mm256_castps128_ps256(_mm_set1_ps(dl0)),
+                _mm_set1_ps(dl1),
+                1,
+            );
+            acc = _mm256_fmadd_ps(scale_vec, _mm256_cvtepi32_ps(quads), acc);
+            corr += 4.0 * (dl0 * x.sums16[xoff / 16] as f32
+                + dl1 * x.sums16[xoff / 16 + 1] as f32);
+        }
+    }
+    let hi = _mm256_extractf128_ps(acc, 1);
+    let lo = _mm256_castps256_ps128(acc);
+    let sum = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehl_ps(sum, sum);
+    let sums = _mm_add_ps(sum, shuf);
+    _mm_cvtss_f32(_mm_add_ss(sums, _mm_shuffle_ps(sums, sums, 1))) - corr
+}
+
+/// v4: gate/up raw Q3_K rows, down Q4_0 rows, interleaved per neuron.
+fn ffn_v4_range(raw: &[u8], x: &[f32], hidden: usize, tile_neurons: usize, tile_start: usize, tile_end: usize, threads: usize) -> Vec<f32> {
+    // Layout per tile: gate/up Q3_K slots, then transposed Q4 down
+    // section [hidden][tile_neurons] (v2 down layout). Down as int8
+    // dot, not f32 axpy: axpy measured ~50ms/layer single-thread.
+    let q3 = hidden / 256 * 110;
+    let down_row_bytes = tile_neurons / 32 * 18;
+    let tile_bytes = tile_neurons * 2 * q3 + hidden * down_row_bytes;
+    let tiles = tile_end.saturating_sub(tile_start);
+    if tiles == 0 { return vec![0f32; hidden]; }
+    let xq = Q8Input::quantize(x);
+    let threads = threads.max(1).min(tiles);
+    let chunk = tiles.div_ceil(threads);
+    let mut a = vec![0f32; tiles * tile_neurons];
+    {
+        let a_ptr = SyncPtrF32(a.as_mut_ptr());
+        crate::pool::parallel(threads, &|worker| {
+            let start = worker * chunk;
+            let end = (start + chunk).min(tiles);
+            for t in start..end {
+                let base = (tile_start + t) * tile_bytes;
+                for slot in 0..tile_neurons {
+                    let sb = base + slot * 2 * q3;
+                    let (g, u) = q3k_dot_q8_pair(&raw[sb..sb+q3], &raw[sb+q3..sb+2*q3], &xq);
+                    unsafe { *a_ptr.get().add(t * tile_neurons + slot) = g / (1.0 + (-g).exp()) * u; }
+                }
+            }
+        });
+    }
+    let q8a: Vec<Q8Input> = (0..tiles)
+        .map(|t| Q8Input::quantize(&a[t * tile_neurons..(t + 1) * tile_neurons]))
+        .collect();
+    let partials: Vec<std::sync::Mutex<Vec<f32>>> = (0..threads)
+        .map(|_| std::sync::Mutex::new(vec![0f32; hidden])).collect();
+    crate::pool::parallel(threads, &|worker| {
+        let start = worker * chunk;
+        let end = (start + chunk).min(tiles);
+        let mut part = vec![0f32; hidden];
+        for t in start..end {
+            let base = (tile_start + t) * tile_bytes + tile_neurons * 2 * q3;
+            for h in 0..hidden {
+                let off = base + h * down_row_bytes;
+                part[h] += q4_dot_q8(&raw[off..off + down_row_bytes], &q8a[t]);
+            }
+        }
+        *partials[worker].lock().unwrap() = part;
     });
     let mut out = vec![0f32; hidden];
-    for p in partials {
-        for (h, v) in p.into_inner().unwrap().iter().enumerate() { out[h] += v; }
+    for part in partials {
+        let part = part.into_inner().unwrap();
+        for h in 0..hidden { out[h] += part[h]; }
     }
     out
 }

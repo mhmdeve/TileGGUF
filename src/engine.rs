@@ -1883,7 +1883,12 @@ fn build_gpu(
         // TILEGGUF_GPU_SPLIT overrides; auto-tune is opt-in
         // (TILEGGUF_SPLIT_AUTO=1, load timing is unstable),
         // fixed 0.05 default otherwise (7B interleaved sweep 2026-12-19: FFN ~317 vs ~325ms at 0.10).
-        let split: f32 = match std::env::var("TILEGGUF_GPU_SPLIT")
+        // v4 gate/up are raw Q3_K, not Q4 rows: GPU extraction
+        // below assumes Q4 layout, so v4 runs CPU-only for now.
+        let split: f32 = if file.version == 4 {
+            0.0
+        } else {
+            match std::env::var("TILEGGUF_GPU_SPLIT")
             .ok()
             .and_then(|v| v.parse().ok())
         {
@@ -1930,6 +1935,7 @@ fn build_gpu(
                     }
                     _ => 0.05,
                 }
+            }
             }
         };
         eprintln!("GPU/CPU FFN split: GPU {split:.2}");
