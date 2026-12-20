@@ -74,6 +74,7 @@ pub fn dequantize(ggml_type: u32, data: &[u8], elements: usize) -> Option<Vec<f3
         6 => dequant_q5_0(data, &mut out),
         7 => dequant_q5_1(data, &mut out),
         8 => dequant_q8_0(data, &mut out),
+        11 => dequant_q3_k(data, &mut out),
         12 => dequant_q4_k(data, &mut out),
         13 => dequant_q5_k(data, &mut out),
         14 => dequant_q6_k(data, &mut out),
@@ -117,6 +118,57 @@ fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
             (q[j + 4] & 0x0f) | ((q[j - 4] >> 6) << 4),
             (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
         )
+    }
+}
+
+
+fn dequant_q3_k(data: &[u8], out: &mut [f32]) {
+    // block_q3_K: hmask(32) qs(64) scales(12) d(2) = 110 bytes / 256
+    for (b, block) in data.chunks_exact(110).enumerate() {
+        if b * 256 >= out.len() { break; }
+        let hm = &block[0..32];
+        let qs = &block[32..96];
+        let d = f16_to_f32(u16::from_le_bytes([block[108], block[109]]));
+        // unpack 12 scale bytes into 16 signed bytes (ggml aux shuffle)
+        let mut aux = [0u32; 4];
+        for i in 0..3 {
+            aux[i] = u32::from_le_bytes(block[96 + i*4..100 + i*4].try_into().unwrap());
+        }
+        let tmp = aux[2];
+        let (km1, km2) = (0x03030303u32, 0x0f0f0f0fu32);
+        aux[2] = ((aux[0] >> 4) & km2) | (((tmp >> 4) & km1) << 4);
+        aux[3] = ((aux[1] >> 4) & km2) | (((tmp >> 6) & km1) << 4);
+        aux[0] = (aux[0] & km2) | (((tmp >> 0) & km1) << 4);
+        aux[1] = (aux[1] & km2) | (((tmp >> 2) & km1) << 4);
+        let mut scales = [0i8; 16];
+        for i in 0..4 {
+            for j in 0..4 {
+                scales[i*4+j] = (aux[i] >> (j*8)) as u8 as i8;
+            }
+        }
+        let y = &mut out[b*256..b*256+256];
+        let mut is = 0usize;
+        let mut m = 1u8;
+        for n in 0..2 {
+            let q = &qs[n*32..n*32+32];
+            let mut shift = 0;
+            for _j in 0..4 {
+                let dl = d * (scales[is] as f32 - 32.0);
+                for l in 0..16 {
+                    let v = ((q[l] >> shift) & 3) as i32 - if hm[l] & m != 0 { 0 } else { 4 };
+                    y[n*128 + _j*32 + l] = dl * v as f32;
+                }
+                is += 1;
+                let dl = d * (scales[is] as f32 - 32.0);
+                for l in 0..16 {
+                    let v = ((q[l+16] >> shift) & 3) as i32 - if hm[l+16] & m != 0 { 0 } else { 4 };
+                    y[n*128 + _j*32 + 16 + l] = dl * v as f32;
+                }
+                is += 1;
+                shift += 2;
+                m <<= 1;
+            }
+        }
     }
 }
 

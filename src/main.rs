@@ -418,6 +418,8 @@ fn cmd_convert(args: &[String]) {
             1
         } else if args.iter().any(|a| a == "--v2") {
             2
+        } else if args.iter().any(|a| a == "--v4") {
+            4
         } else {
             3
         },

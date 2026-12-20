@@ -138,7 +138,15 @@ pub fn convert(
     let tiles_per_layer = intermediate.div_ceil(tile_neurons);
     let padded_intermediate = tiles_per_layer * tile_neurons;
     let row_bytes = hidden / 32 * 18;
-    let tile_bytes = tile_neurons * row_bytes * 3;
+    let q3_row_bytes = hidden / 256 * 110;
+    if version == 4 && hidden % 256 != 0 {
+        return Err(invalid("v4 Q3_K tiles need hidden multiple of 256".into()));
+    }
+    let tile_bytes = if version == 4 {
+        tile_neurons * (2 * q3_row_bytes + row_bytes)
+    } else {
+        tile_neurons * row_bytes * 3
+    };
 
     let mut layer_blobs: Vec<Vec<u8>> = Vec::new();
     let mut source_ffn_bytes = 0u64;
@@ -227,6 +235,17 @@ pub fn convert(
             let tile = pos / tile_neurons;
             let slot = pos % tile_neurons;
             let tile_base = tile * tile_bytes;
+            if version == 4 {
+                // gate/up copied raw Q3_K (no requant), down Q4_0 below
+                if gate_t.ggml_type != 11 || up_t.ggml_type != 11 {
+                    return Err(invalid("v4 needs Q3_K gate/up source tensors".into()));
+                }
+                let slot_bytes = 2 * q3_row_bytes + row_bytes;
+                let dst = tile_base + slot * slot_bytes;
+                blob[dst..dst+q3_row_bytes].copy_from_slice(&gate_raw[neuron*q3_row_bytes..(neuron+1)*q3_row_bytes]);
+                blob[dst+q3_row_bytes..dst+2*q3_row_bytes].copy_from_slice(&up_raw[neuron*q3_row_bytes..(neuron+1)*q3_row_bytes]);
+                continue;
+            }
             // gate + up sections
             for (section, matrix) in [(0usize, &gate), (1usize, &up)] {
                 let row = &matrix[neuron * hidden..(neuron + 1) * hidden];
@@ -281,7 +300,9 @@ pub fn convert(
                 for h in 0..hidden {
                     values[h] = down[h * intermediate + neuron];
                 }
-                let start = if version == 3 {
+                let start = if version == 4 {
+                    tile * tile_bytes + slot * (2 * q3_row_bytes + row_bytes) + 2 * q3_row_bytes
+                } else if version == 3 {
                     tile * tile_bytes + slot * 3 * row_bytes + 2 * row_bytes
                 } else {
                     tile * tile_bytes + 2 * tile_neurons * row_bytes + slot * row_bytes
@@ -383,7 +404,7 @@ pub fn open_ggt(path: &Path) -> io::Result<GgtFile> {
         Ok(u32::from_le_bytes(b))
     };
     let version = read_u32(&mut f)?;
-    if !(1..=3).contains(&version) {
+    if !(1..=4).contains(&version) {
         return Err(invalid(format!("unsupported .ggt version {version}")));
     }
     let hidden = read_u32(&mut f)? as usize;
@@ -2043,6 +2064,9 @@ pub fn ffn_tiles_range(
     if version == 2 {
         return ffn_v2_range(raw, x, hidden, tile_neurons, tile_start, tile_end, threads);
     }
+    if version == 4 {
+        return ffn_v4_range(raw, x, hidden, tile_neurons, tile_start, tile_end, threads);
+    }
     let threads = threads.max(1).min(tiles);
     let chunk = tiles.div_ceil(threads);
     let partials: Vec<std::sync::Mutex<Vec<f32>>> = (0..threads)
@@ -2065,6 +2089,86 @@ pub fn ffn_tiles_range(
         for h in 0..hidden {
             out[h] += p[h];
         }
+    }
+    out
+}
+
+
+fn q3k_dot(row: &[u8], x: &[f32]) -> f32 {
+    // Scalar Q3_K dot, no allocation. SIMD version after correctness
+    // is proven on a real Q3_K model.
+    let mut total = 0f32;
+    for (b, block) in row.chunks_exact(110).enumerate() {
+        let hm = &block[0..32];
+        let qs = &block[32..96];
+        let d = crate::dequant::f16_to_f32(u16::from_le_bytes([block[108], block[109]]));
+        let mut aux = [0u32; 4];
+        for i in 0..3 {
+            aux[i] = u32::from_le_bytes(block[96 + i*4..100 + i*4].try_into().unwrap());
+        }
+        let tmp = aux[2];
+        let (km1, km2) = (0x03030303u32, 0x0f0f0f0fu32);
+        aux[2] = ((aux[0] >> 4) & km2) | (((tmp >> 4) & km1) << 4);
+        aux[3] = ((aux[1] >> 4) & km2) | (((tmp >> 6) & km1) << 4);
+        aux[0] = (aux[0] & km2) | (((tmp >> 0) & km1) << 4);
+        aux[1] = (aux[1] & km2) | (((tmp >> 2) & km1) << 4);
+        let mut scales = [0i8; 16];
+        for i in 0..4 { for j in 0..4 { scales[i*4+j] = (aux[i] >> (j*8)) as u8 as i8; } }
+        let xb = &x[b*256..b*256+256];
+        let mut is = 0usize;
+        let mut m = 1u8;
+        for n in 0..2 {
+            let q = &qs[n*32..n*32+32];
+            let mut shift = 0;
+            for j in 0..4 {
+                for half in 0..2 {
+                    let dl = d * (scales[is] as f32 - 32.0);
+                    is += 1;
+                    for l in 0..16 {
+                        let v = ((q[half*16+l] >> shift) & 3) as i32
+                            - if hm[half*16+l] & m != 0 { 0 } else { 4 };
+                        total += dl * v as f32 * xb[n*128 + j*32 + half*16 + l];
+                    }
+                }
+                shift += 2;
+                m <<= 1;
+            }
+        }
+    }
+    total
+}
+
+/// v4: gate/up raw Q3_K rows, down Q4_0 rows, interleaved per neuron.
+fn ffn_v4_range(raw: &[u8], x: &[f32], hidden: usize, tile_neurons: usize, tile_start: usize, tile_end: usize, threads: usize) -> Vec<f32> {
+    let q3 = hidden / 256 * 110;
+    let q4 = hidden / 32 * 18;
+    let slot_bytes = 2 * q3 + q4;
+    let tile_bytes = tile_neurons * slot_bytes;
+    let tiles = tile_end - tile_start;
+    let threads = threads.max(1).min(tiles.max(1));
+    let chunk = tiles.div_ceil(threads);
+    let partials: Vec<std::sync::Mutex<Vec<f32>>> = (0..threads)
+        .map(|_| std::sync::Mutex::new(vec![0f32; hidden])).collect();
+    crate::pool::parallel(threads, &|t| {
+        let start = tile_start + t * chunk;
+        let end = (tile_start + (t + 1) * chunk).min(tile_end);
+        let mut out = vec![0f32; hidden];
+        for tile in start..end {
+            for slot in 0..tile_neurons {
+                let base = tile * tile_bytes + slot * slot_bytes;
+                let g = q3k_dot(&raw[base..base+q3], x);
+                let u = q3k_dot(&raw[base+q3..base+2*q3], x);
+                let a = g / (1.0 + (-g).exp()) * u;
+                if a.abs() >= skip_a_threshold() {
+                    q4_axpy(&raw[base+2*q3..base+2*q3+q4], a, &mut out);
+                }
+            }
+        }
+        *partials[t].lock().unwrap() = out;
+    });
+    let mut out = vec![0f32; hidden];
+    for p in partials {
+        for (h, v) in p.into_inner().unwrap().iter().enumerate() { out[h] += v; }
     }
     out
 }
